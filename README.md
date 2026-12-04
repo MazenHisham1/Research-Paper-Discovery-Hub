@@ -242,6 +242,11 @@ docker run -p 5023:10000 researchhub-backend
 Swagger UI will be accessible at: `http://localhost:5023/swagger`
 
 ---
+## Limitations
+- **Limited Research Coverage:** `OpenAlex` primarily provides metadata and abstracts, limiting deep analysis of full research papers and experimental results.
+- **AI Reliability:** Grounded generation does not eliminate hallucinations or guarantee citation accuracy and evidence consistency.
+- **Scalability & Security:** External API dependencies, rate limits, serverless execution constraints, and the need for stronger authentication, persistence, and monitoring.
+---
 
 ## 🇪🇬 دليل التشغيل باللغة العربية (Arabic Quick Start)
 
