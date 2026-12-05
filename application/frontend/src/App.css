@@ -515,6 +515,30 @@
   color: #A5D6A7;
 }
 
+/* Plain-text Memory Active indicator inside Sidebar */
+.sidebar-memory-row {
+  padding: 6px 16px 2px;
+  background-color: #FFFFFF;
+}
+
+.dark-theme .sidebar-memory-row {
+  background-color: var(--surface-card-assistant, #18231C);
+}
+
+.sidebar-memory-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--sage-700, #526D5C);
+  cursor: help;
+}
+
+.dark-theme .sidebar-memory-text {
+  color: rgba(200, 230, 201, 0.85);
+}
+
 /* Sidebar Sheet Footer */
 .sidebar-footer {
   padding: 10px 16px;
@@ -1421,6 +1445,14 @@
   color: rgba(228, 237, 230, 0.65) !important;
 }
 
+.thinking-level-model-name {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+}
+
 .dark-theme .glass-composer-capsule .ant-sender .thinking-level-trigger {
   background: rgba(255, 255, 255, 0.1) !important;
   border-color: rgba(255, 255, 255, 0.2) !important;
@@ -1824,6 +1856,10 @@
     padding: 0 8px !important;
     font-size: 11px !important;
     gap: 4px !important;
+  }
+
+  .thinking-level-model-name {
+    max-width: 74px;
   }
 
   .chat-disclaimer {

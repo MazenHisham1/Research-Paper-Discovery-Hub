@@ -1014,18 +1014,93 @@ function enforceSentenceLimit(text, limit) {
 
 // Removes leaked drafting/planning lines and stray metadata markers (Fix 5)
 const PLANNING_LINE_RE =
-  /^(?:hmm+\b|wait[,.\s]|let me (?:think|check|see|re-?read|list|recall|draft|restate|summari[sz]e|reconsider)\b|we need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|i need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|now,? for the metadata|actually,? the (?:paper|title|claim)|maybe\b[^\n]*\?(?:\s*hmm+\.?)?\s*$|(?:provide|output|write) (?:a )?concise summary|then (?:the )?metadata|max(?:imum)? [\d,]+ tokens)/i;
+  /^(?:hmm+\b|wait[,.\s]|let me (?:think|check|see|re-?read|list|recall|draft|restate|summari[sz]e|reconsider)\b|we need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|i need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|now,? for the metadata|actually,? the (?:paper|title|claim)|maybe\b[^\n]*\?(?:\s*hmm+\.?)?\s*$|(?:provide|output|write) (?:a )?concise summary|then (?:the )?metadata|max(?:imum)? [\d,]+ tokens|the type options\s*:|empirical\s*\|\s*theoretical\s*\|\s*review)/i;
+
+const LEAKED_META_LINE_RE =
+  /<{2,}\s*(?:END_)?METADATA\s*>{2,}|\b(?:END_)?METADATA\b|Include\s+updatedSummary|The\s+type\s+options\s*:|empirical\s*\|\s*theoretical\s*\|\s*review/;
+
+function isLeakedMetadataJson(block) {
+  const hasPaperClaim =
+    /"paperId"\s*:/.test(block) && (/"text"\s*:/.test(block) || /"type"\s*:/.test(block));
+  const hasSummaryMeta =
+    /"updatedSummary"\s*:/.test(block) && /"claims"\s*:/.test(block);
+  return hasPaperClaim || hasSummaryMeta;
+}
+
+function findBalancedJsonEnd(text, startIdx) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripLeakedMetadataJsonBlocks(text) {
+  if (!text || !text.includes('{')) return text;
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '{') {
+      const end = findBalancedJsonEnd(text, i);
+      if (end !== -1 && isLeakedMetadataJson(text.slice(i, end + 1))) {
+        let next = end + 1;
+        const lineRest = text.slice(next).match(/^[^\n]*/)[0];
+        if (/^\s*(?:[—–-]|\.\s|$)/.test(lineRest)) {
+          next += lineRest.length;
+        }
+        i = next;
+        continue;
+      }
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out.replace(/```(?:json)?\s*```/gi, '');
+}
 
 function cleanFinalAnswer(text) {
   if (!text || typeof text !== 'string') return text;
   let out = text;
-  const meta = findMetadataStart(out);
-  if (meta) out = out.substring(0, meta.index);
-  out = out.replace(META_END_RE, '').replace(/<{2,3}\s*(?:END_)?METADATA\s*>{0,3}/g, '');
+  // Strip genuine trailing/embedded metadata JSON blocks preceded by <<<METADATA>>>
+  out = out.replace(/<{2,}\s*METADATA\s*>{2,}\s*\{[\s\S]*?(?:<{2,}\s*END_METADATA\s*>{2,}|$)/gi, '');
+  // Strip leaked raw claim/summary JSON objects and any trailing self-talk on that line
+  out = stripLeakedMetadataJsonBlocks(out);
+  // Filter leaked instruction lines and drafting self-talk
   out = out
     .split('\n')
-    .filter((line) => !PLANNING_LINE_RE.test(line.trim()))
+    .filter((line) => {
+      const trimmed = line.trim();
+      return (
+        !PLANNING_LINE_RE.test(trimmed) &&
+        !LEAKED_META_LINE_RE.test(trimmed) &&
+        !/include\s+updatedsummary/i.test(trimmed) &&
+        !/the\s+type\s+options\s*:/i.test(trimmed) &&
+        !/empirical\s*\|\s*theoretical\s*\|\s*review/i.test(trimmed)
+      );
+    })
     .join('\n');
+  // Clean any stray metadata markers that remained inline
+  out = out.replace(/<{2,}\s*(?:END_)?METADATA\s*>{0,}/gi, '');
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -2595,4 +2670,5 @@ export {
   buildGeminiThinkingConfig,
   buildOpenRouterReasoning,
   getModelThinkingCapabilities,
+  cleanFinalAnswer,
 };

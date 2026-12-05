@@ -172,6 +172,38 @@ function formatTimestamp(ts: number): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
+function cleanDisplayMarkdown(text: string): string {
+  if (!text) return '';
+  let cleaned = text;
+
+  // Strip complete or in-progress <<<METADATA>>> / <<METADATA>>> blocks
+  cleaned = cleaned.replace(/<{2,3}\s*METADATA\s*>{2,3}[\s\S]*$/i, '');
+  cleaned = cleaned.replace(/<{2,3}\s*END_METADATA\s*>{2,3}/gi, '');
+  cleaned = cleaned.replace(/<{2,3}\s*(?:M(?:E(?:T(?:A(?:D(?:A(?:T(?:A)?)?)?)?)?)?)?)?$/i, '');
+
+  // Strip leaked prompt instruction lines
+  cleaned = cleaned.replace(
+    /^\s*(?:[-*]\s*)?(?:Include\s+updatedSummary\b|The\s+type\s+options\s*:|type\s+options\s*:\s*empirical\b).*$/gim,
+    ''
+  );
+
+  // Strip leaked fenced JSON blocks or raw claim/metadata JSON objects during streaming
+  cleaned = cleaned.replace(
+    /```(?:json)?\s*[\s\S]*?(?:"claims"|"updatedSummary"|"paperId"|"sourcePassage")[\s\S]*?(?:```|$)/gi,
+    ''
+  );
+  cleaned = cleaned.replace(
+    /(?:^|\n)\s*(?:\[\s*)?\{\s*"(?:claims|updatedSummary|text)"\s*:[\s\S]*?(?:"paperId"|"updatedSummary"|"claims"|"sourcePassage"|"type"|"evidence")[\s\S]*$/i,
+    ''
+  );
+  cleaned = cleaned.replace(
+    /(?:^|\n)\s*(?:\[\s*)?\{\s*"(?:claims|updatedSummary)"\s*:[\s\S]*$/i,
+    ''
+  );
+
+  return cleaned.trimEnd();
+}
+
 export interface AttachmentItem {
   id: string;
   name: string;
@@ -560,10 +592,11 @@ export const App: React.FC = () => {
     return [...personalized, ...RECOMMENDATIONS].slice(0, 4);
   }, [userPreferences.favoriteTopics, userPreferences.preferredKeywords]);
 
-  const activeModelId =
-    settings.provider === 'gemini'
-      ? settings.geminiModel || 'gemini-2.5-flash'
-      : settings.openRouterModel || settings.selectedModel || 'openrouter/free';
+  const isGeminiProvider = settings.provider === 'gemini';
+  const activeProviderKey = isGeminiProvider ? 'gemini' : 'openrouter';
+  const activeModelId = isGeminiProvider
+    ? settings.geminiModel || 'gemini-2.5-flash'
+    : settings.openRouterModel || settings.selectedModel || 'openrouter/free';
 
   const activeModelCaps = useMemo(
     () => getModelThinkingCapabilities(activeModelId, availableModels),
@@ -577,6 +610,13 @@ export const App: React.FC = () => {
       ? preferred
       : 'auto';
   }, [activeModelCaps, settings.thinkingLevel]);
+
+  const shortModelName = useMemo(() => {
+    const raw = isGeminiProvider
+      ? activeModelId.replace(/^gemini-/i, '')
+      : activeModelId.replace(/:free$/i, '').replace(/^openrouter\//i, '').split('/').pop() || 'free';
+    return raw;
+  }, [activeModelId, isGeminiProvider]);
 
   const thinkingTriggerLabel = useMemo(() => {
     if (!activeModelCaps.supportsThinking) {
@@ -593,8 +633,36 @@ export const App: React.FC = () => {
     return isArabic ? entry.ar : entry.en;
   }, [activeModelCaps.supportsThinking, effectiveThinkingLevel, isArabic]);
 
-  const thinkingMenuItems: MenuProps['items'] = useMemo(() => {
-    const options: Array<{
+  const modelThinkingMenuItems: MenuProps['items'] = useMemo(() => {
+    const openRouterModelsFromApi = availableModels.filter((m) => m.provider === 'openrouter');
+    const openRouterList =
+      openRouterModelsFromApi.length > 0
+        ? openRouterModelsFromApi.map((m) => ({ id: m.id, name: m.name || m.id }))
+        : [
+            { id: 'openrouter/free', name: 'Free Models Auto-Router' },
+            {
+              id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+              name: 'NVIDIA Nemotron 3 Nano Omni',
+            },
+            { id: 'liquid/lfm-3-1.7b:free', name: 'LiquidAI LFM3-1.7B' },
+            { id: 'google/gemma-4-26b-a4b-it:free', name: 'Google Gemma 4 26B A4B' },
+            { id: 'baidu/ernie-5.5-flash-preview:free', name: 'Baidu ERNIE 5.5 Flash' },
+            { id: 'google/gemma-4-31b-it:free', name: 'Google Gemma 4 31B' },
+          ];
+
+    const geminiModelsFromApi = availableModels.filter((m) => m.provider === 'gemini');
+    const geminiList =
+      geminiModelsFromApi.length > 0
+        ? geminiModelsFromApi.map((m) => ({ id: m.id, name: m.name || m.id }))
+        : [
+            { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+            { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+            { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash' },
+            { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash' },
+            { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+          ];
+
+    const levelOptions: Array<{
       key: ThinkingLevel;
       titleEn: string;
       titleAr: string;
@@ -644,75 +712,131 @@ export const App: React.FC = () => {
       },
     ];
 
-    const levelItems: NonNullable<MenuProps['items']> = options.map((opt) => {
-      const isSupported =
-        activeModelCaps.supportsThinking &&
-        activeModelCaps.supportedThinkingLevels.includes(opt.key);
-      const unsupportedNote =
-        opt.key === 'off' && activeModelCaps.supportsThinking
-          ? isArabic
-            ? 'غير متاح لهذا الموديل'
-            : 'Not supported on Pro'
-          : isArabic
-            ? 'غير مدعوم لهذا الموديل'
-            : 'Not supported on this model';
+    const buildModelItem = (
+      provider: 'openrouter' | 'gemini',
+      m: { id: string; name: string }
+    ): NonNullable<MenuProps['items']>[number] => {
+      const caps = getModelThinkingCapabilities(m.id, availableModels);
+      const isActiveModel = provider === activeProviderKey && m.id === activeModelId;
 
-      return {
-        key: opt.key,
-        icon: opt.icon,
-        disabled: !isSupported,
-        label: (
-          <div
-            dir={isArabic ? 'rtl' : 'ltr'}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              lineHeight: 1.3,
-              padding: '2px 0',
-              opacity: isSupported ? 1 : 0.6,
-            }}
-          >
-            <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-              {isArabic ? opt.titleAr : opt.titleEn}
-            </span>
-            <span style={{ fontSize: 11, opacity: 0.75 }}>
-              {isSupported ? (isArabic ? opt.descAr : opt.descEn) : unsupportedNote}
-            </span>
-          </div>
-        ),
-      };
-    });
-
-    if (!activeModelCaps.supportsThinking) {
-      return [
-        {
-          key: 'unsupported-notice',
-          disabled: true,
+      if (!caps.supportsThinking) {
+        return {
+          key: `model::${provider}::${m.id}`,
+          icon: <ThunderboltOutlined style={{ color: isActiveModel ? '#3C5245' : '#6B7280' }} />,
           label: (
             <div
               dir={isArabic ? 'rtl' : 'ltr'}
               style={{
-                fontSize: 11.5,
-                fontWeight: 600,
-                color: '#6B7280',
-                maxWidth: 230,
-                whiteSpace: 'normal',
-                lineHeight: 1.35,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                minWidth: 210,
               }}
             >
-              {isArabic
-                ? 'هذا الموديل لا يدعم مستويات التفكير'
-                : "This model doesn't support thinking levels"}
+              <span
+                style={{
+                  fontWeight: isActiveModel ? 700 : 500,
+                  fontSize: 12.5,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  maxWidth: 185,
+                }}
+              >
+                {m.name}
+              </span>
+              <span style={{ fontSize: 10.5, opacity: 0.65, flexShrink: 0 }}>
+                {isArabic ? 'بدون تفكير' : 'No Think'}
+              </span>
             </div>
           ),
-        },
-        { type: 'divider' },
-        ...levelItems,
-      ];
-    }
+        };
+      }
 
-    return levelItems;
-  }, [activeModelCaps, isArabic]);
+      const subItems: NonNullable<MenuProps['items']> = levelOptions.map((opt) => {
+        const isSupported = caps.supportedThinkingLevels.includes(opt.key);
+        const unsupportedNote =
+          opt.key === 'off'
+            ? isArabic
+              ? 'غير متاح لهذا الموديل'
+              : 'Not supported on Pro'
+            : isArabic
+              ? 'غير مدعوم لهذا الموديل'
+              : 'Not supported';
+
+        return {
+          key: `level::${provider}::${m.id}::${opt.key}`,
+          icon: opt.icon,
+          disabled: !isSupported,
+          label: (
+            <div
+              dir={isArabic ? 'rtl' : 'ltr'}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                lineHeight: 1.3,
+                padding: '2px 0',
+                opacity: isSupported ? 1 : 0.55,
+              }}
+            >
+              <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                {isArabic ? opt.titleAr : opt.titleEn}
+              </span>
+              <span style={{ fontSize: 11, opacity: 0.75 }}>
+                {isSupported ? (isArabic ? opt.descAr : opt.descEn) : unsupportedNote}
+              </span>
+            </div>
+          ),
+        };
+      });
+
+      return {
+        key: `submenu::${provider}::${m.id}`,
+        icon: <BulbOutlined style={{ color: isActiveModel ? '#2E7D32' : '#526D5C' }} />,
+        label: (
+          <span
+            style={{
+              fontWeight: isActiveModel ? 700 : 500,
+              fontSize: 12.5,
+              display: 'inline-block',
+              maxWidth: 210,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {m.name}
+          </span>
+        ),
+        children: subItems,
+      };
+    };
+
+    return [
+      {
+        key: 'group-openrouter',
+        type: 'group',
+        label: (
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#3C5245' }}>
+            OpenRouter
+          </span>
+        ),
+        children: openRouterList.map((m) => buildModelItem('openrouter', m)),
+      },
+      { type: 'divider' },
+      {
+        key: 'group-gemini',
+        type: 'group',
+        label: (
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#3C5245' }}>
+            Google Gemini
+          </span>
+        ),
+        children: geminiList.map((m) => buildModelItem('gemini', m)),
+      },
+    ];
+  }, [activeModelId, activeProviderKey, availableModels, isArabic]);
 
   // Create new chat
   const handleNewChat = () => {
@@ -1427,6 +1551,25 @@ export const App: React.FC = () => {
                     )}
                   </div>
 
+                  {/* Plain-text Memory Active Indicator above Sidebar Footer */}
+                  {currentConversation?.summary && (
+                    <Popover
+                      title={isArabic ? 'ملخص سياق المحادثة' : 'Rolling Context Summary'}
+                      content={
+                        <div style={{ maxWidth: 320, fontSize: '12.5px', lineHeight: 1.55 }}>
+                          {currentConversation.summary}
+                        </div>
+                      }
+                    >
+                      <div className="sidebar-memory-row">
+                        <span className="sidebar-memory-text">
+                          <DatabaseOutlined style={{ fontSize: 12 }} />
+                          <span>{isArabic ? 'الذاكرة نشطة' : 'Memory Active'}</span>
+                        </span>
+                      </div>
+                    </Popover>
+                  )}
+
                   {/* Sidebar Sheet Footer */}
                   <div className="sidebar-footer">
                     <Tooltip title={isArabic ? 'إعدادات الاتصال واللغة' : 'Backend & Language Settings'}>
@@ -1509,34 +1652,6 @@ export const App: React.FC = () => {
                   >
                     <span className="hide-on-mobile">{isArabic ? 'تحدث مع أمين المكتبة' : 'Talk to Librarian'}</span>
                   </Button>
-
-                  {/* Memory Active Tag (Clean Minimalist Design, No Brain Emoji) */}
-                  {currentConversation?.summary && (
-                    <Popover
-                      title={isArabic ? 'ملخص سياق المحادثة' : 'Rolling Context Summary'}
-                      content={
-                        <div style={{ maxWidth: 360, fontSize: '12.5px', lineHeight: 1.55 }}>
-                          {currentConversation.summary}
-                        </div>
-                      }
-                    >
-                      <Tag
-                        icon={<DatabaseOutlined style={{ color: '#C8E6C9' }} />}
-                        style={{
-                          cursor: 'pointer',
-                          margin: 0,
-                          fontWeight: 600,
-                          borderRadius: 9999,
-                          background: 'rgba(255, 255, 255, 0.18)',
-                          color: '#FFFFFF',
-                          border: '1px solid rgba(255, 255, 255, 0.35)',
-                          padding: '2px 8px',
-                        }}
-                      >
-                        <span className="hide-on-mobile">{isArabic ? 'الذاكرة نشطة' : 'Memory Active'}</span>
-                      </Tag>
-                    </Popover>
-                  )}
                 </Space>
 
                 <Space align="center" wrap size={6}>
@@ -1839,8 +1954,15 @@ export const App: React.FC = () => {
                                 )}
                                 {msg.content && (
                                   <div className="markdown-content">
-                                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                                      {msg.content}
+                                    <ReactMarkdown
+                                      remarkPlugins={[remarkGfm]}
+                                      components={{
+                                        a: ({ node: _node, ...props }) => (
+                                          <a {...props} target="_blank" rel="noopener noreferrer" />
+                                        ),
+                                      }}
+                                    >
+                                      {cleanDisplayMarkdown(msg.content)}
                                     </ReactMarkdown>
                                     {msg.isStreaming && <span className="streaming-cursor" />}
                                   </div>
@@ -2161,36 +2283,53 @@ export const App: React.FC = () => {
                         <Space size={6} align="center">
                           <Tooltip
                             title={
-                              !activeModelCaps.supportsThinking
+                              activeModelCaps.supportsThinking
                                 ? isArabic
-                                  ? 'هذا الموديل لا يدعم مستويات التفكير'
-                                  : "This model doesn't support thinking levels"
+                                  ? 'اختيار الموديل ومستوى التفكير'
+                                  : 'Select Model & Thinking Level'
                                 : isArabic
-                                  ? 'مستوى التفكير والاستنتاج'
-                                  : 'Thinking / Reasoning Level'
+                                  ? 'اختيار الموديل (هذا الموديل لا يدعم مستويات التفكير)'
+                                  : "Select Model (This model doesn't support thinking levels)"
                             }
                           >
                             <Dropdown
                               menu={{
-                                items: thinkingMenuItems,
+                                items: modelThinkingMenuItems,
                                 onClick: ({ key }) => {
-                                  if (!activeModelCaps.supportsThinking) return;
-                                  if (
-                                    key === 'auto' ||
-                                    key === 'off' ||
-                                    key === 'low' ||
-                                    key === 'medium' ||
-                                    key === 'high'
-                                  ) {
+                                  if (key.startsWith('model::')) {
+                                    const [, prov, ...rest] = key.split('::');
+                                    const modelId = rest.join('::');
+                                    const provider = prov === 'gemini' ? 'gemini' : 'openrouter';
                                     setSettings((prev) => ({
                                       ...prev,
-                                      thinkingLevel: key,
+                                      provider,
+                                      selectedModel: modelId,
+                                      ...(provider === 'gemini'
+                                        ? { geminiModel: modelId }
+                                        : { openRouterModel: modelId }),
+                                    }));
+                                  } else if (key.startsWith('level::')) {
+                                    const parts = key.split('::');
+                                    const prov = parts[1];
+                                    const level = parts[parts.length - 1] as ThinkingLevel;
+                                    const modelId = parts.slice(2, -1).join('::');
+                                    const provider = prov === 'gemini' ? 'gemini' : 'openrouter';
+                                    setSettings((prev) => ({
+                                      ...prev,
+                                      provider,
+                                      selectedModel: modelId,
+                                      ...(provider === 'gemini'
+                                        ? { geminiModel: modelId }
+                                        : { openRouterModel: modelId }),
+                                      thinkingLevel: level,
                                     }));
                                   }
                                 },
-                                selectedKeys: effectiveThinkingLevel
-                                  ? [effectiveThinkingLevel]
-                                  : [],
+                                selectedKeys: [
+                                  activeModelCaps.supportsThinking && effectiveThinkingLevel
+                                    ? `level::${activeProviderKey}::${activeModelId}::${effectiveThinkingLevel}`
+                                    : `model::${activeProviderKey}::${activeModelId}`,
+                                ],
                               }}
                               trigger={['click']}
                               placement={isRtl ? 'topLeft' : 'topRight'}
@@ -2205,20 +2344,28 @@ export const App: React.FC = () => {
                                 }`}
                                 disabled={loading}
                                 aria-label={
-                                  isArabic
-                                    ? `مستوى التفكير: ${thinkingTriggerLabel}`
-                                    : `Thinking level: ${thinkingTriggerLabel}`
+                                  activeModelCaps.supportsThinking
+                                    ? isArabic
+                                      ? `الموديل ${shortModelName}، مستوى التفكير: ${thinkingTriggerLabel}`
+                                      : `Model ${shortModelName}, thinking level: ${thinkingTriggerLabel}`
+                                    : isArabic
+                                      ? `الموديل ${shortModelName}`
+                                      : `Model ${shortModelName}`
                                 }
                               >
-                                {!activeModelCaps.supportsThinking ||
-                                effectiveThinkingLevel === 'off' ? (
-                                  <ThunderboltOutlined style={{ fontSize: 13 }} />
-                                ) : (
-                                  <BulbOutlined style={{ fontSize: 13 }} />
-                                )}
-                                <span className="thinking-level-label">
-                                  {thinkingTriggerLabel}
+                                <span className="thinking-level-model-name">
+                                  {isGeminiProvider ? '⚡' : '🚀'} {shortModelName}
                                 </span>
+                                {activeModelCaps.supportsThinking && (
+                                  <>
+                                    <span aria-hidden="true" style={{ opacity: 0.45 }}>
+                                      ·
+                                    </span>
+                                    <span className="thinking-level-label">
+                                      {thinkingTriggerLabel}
+                                    </span>
+                                  </>
+                                )}
                                 <DownOutlined style={{ fontSize: 10, opacity: 0.75 }} />
                               </Button>
                             </Dropdown>

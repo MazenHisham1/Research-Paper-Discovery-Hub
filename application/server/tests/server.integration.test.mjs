@@ -5,6 +5,7 @@ import http from 'node:http';
 import handleRequest, {
   buildFinalClaims,
   buildPrompt,
+  cleanFinalAnswer,
   searchOpenAlex,
   normalizeThinkingLevel,
   buildGeminiThinkingConfig,
@@ -1071,4 +1072,20 @@ test('GET /api/chat/models returns thinking capability metadata and OpenRouter s
     assert.equal(chatRes.status, 200);
     assert.equal(capturedLiquidBody.reasoning, undefined);
   });
+});
+
+
+test('cleanFinalAnswer strips leaked metadata markers, instructions, and raw claim JSON', () => {
+  const dirty = [
+    'Real scientific answer paragraph.',
+    '<<METADATA>>> and <<<END_METADATA>>>. Include updatedSummary (concise, max 10,000 tokens) and claims.',
+    '{"text": "The retrieved paper does not address farm map generation.", "type": "review", "paperId": "https://openalex.org/W2313104562"} — but is that "citing"? The type options: empirical | theoretical | review. Hmm.',
+  ].join('\n\n');
+
+  const cleaned = cleanFinalAnswer(dirty);
+  assert.equal(cleaned.includes('Real scientific answer paragraph.'), true);
+  assert.equal(cleaned.includes('METADATA'), false);
+  assert.equal(cleaned.includes('updatedSummary'), false);
+  assert.equal(cleaned.includes('paperId'), false);
+  assert.equal(cleaned.includes('type options'), false);
 });
