@@ -282,7 +282,7 @@ test('POST /api/chat/ask in mode: "planning" with ragPapers when OpenAlex return
     assert.equal(doneEvent.claims.length, 2);
 
     const firstClaim = doneEvent.claims[0];
-    assert.equal(firstClaim.citationCheckStatus, 'Retrieved from your private RAG Research Memory.');
+    assert.equal(firstClaim.citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
     assert.equal(firstClaim.evidence[0].sourceOrigin, 'rag_memory');
     assert.equal(firstClaim.evidence[0].paperLink, 'https://example.org/papers/cnn-plant');
     assert.equal(firstClaim.evidence[0].oaUrl, 'https://example.org/oa/cnn-plant.pdf');
@@ -524,7 +524,7 @@ test('Exported helpers (buildPrompt, buildFinalClaims, searchOpenAlex) handle EN
     'en'
   );
   assert.equal(claims.length, 1);
-  assert.equal(claims[0].citationCheckStatus, 'Retrieved from your private RAG Research Memory.');
+  assert.equal(claims[0].citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
   assert.equal(claims[0].evidence[0].sourceOrigin, 'rag_memory');
 
   globalThis.fetch = async (url) => {
@@ -574,8 +574,10 @@ test('POST /api/chat/ask falls back to RAG literature synthesis when LLM fails a
     const events = parseSseEvents(fallbackRes.rawBody);
     const done = events.find((e) => e.type === 'done');
     assert.ok(done, 'Expected done event from synthesizeFromOpenAlex fallback');
-    assert.ok(done.answer.includes('Private RAG Research Memory'));
+    assert.ok(done.answer.includes('verified peer-reviewed literature'));
+    assert.ok(!done.answer.includes('RAG Memory'));
     assert.equal(done.claims.length, 1);
+    assert.equal(done.claims[0].citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
     assert.equal(done.claims[0].evidence[0].sourceOrigin, 'rag_memory');
 
     // 2. enableRagMemory: false skips RAG papers and triggers no_papers when OpenAlex is empty

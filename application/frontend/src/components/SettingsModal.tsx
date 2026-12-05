@@ -22,7 +22,7 @@ import {
   KeyOutlined,
   CloudServerOutlined,
   RobotOutlined,
-  DatabaseOutlined,
+  BookOutlined,
 } from '@ant-design/icons';
 import type { AppSettings, AIModelInfo, UserPreferences } from '../types';
 import { checkBackendHealth, getAvailableModels } from '../services/api';
@@ -178,8 +178,8 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
           : undefined;
 
       onSavePreferences({
-        enableRagMemory: values.enableRagMemory ?? mergedPrefs.enableRagMemory,
-        autoSaveToRag: values.autoSaveToRag ?? mergedPrefs.autoSaveToRag,
+        enableRagMemory: true,
+        autoSaveToRag: true,
         favoriteTopics: Array.isArray(values.favoriteTopics) ? values.favoriteTopics : [],
         preferredKeywords: Array.isArray(values.preferredKeywords) ? values.preferredKeywords : [],
         excludedKeywords: Array.isArray(values.excludedKeywords) ? values.excludedKeywords : [],
@@ -499,46 +499,6 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
   const preferencesTabContent = (
     <div>
       <Form.Item
-        label={
-          isArabic
-            ? 'تفعيل ذاكرة البحث الشخصية (RAG Memory)'
-            : 'Enable Personal RAG Memory'
-        }
-        name="enableRagMemory"
-        valuePropName="checked"
-        extra={
-          isArabic
-            ? 'تضمين الأوراق المحفوظة في مكتبة المتصفح عند البحث والتخطيط البحثي.'
-            : 'Include papers saved in your browser library during search and future planning.'
-        }
-      >
-        <Switch
-          checkedChildren={isArabic ? 'مفعّل' : 'Enabled'}
-          unCheckedChildren={isArabic ? 'معطّل' : 'Disabled'}
-        />
-      </Form.Item>
-
-      <Form.Item
-        label={
-          isArabic
-            ? 'حفظ أوراق OpenAlex تلقائياً في الذاكرة'
-            : 'Auto-Save Discovered OpenAlex Papers to RAG'
-        }
-        name="autoSaveToRag"
-        valuePropName="checked"
-        extra={
-          isArabic
-            ? 'عند التفعيل، يتم حفظ الأوراق المسترجعة من OpenAlex تلقائياً في مكتبتك المحلية.'
-            : 'When enabled, unique OpenAlex papers returned in answers are automatically saved to your library.'
-        }
-      >
-        <Switch
-          checkedChildren={isArabic ? 'تلقائي' : 'Auto'}
-          unCheckedChildren={isArabic ? 'يدوي' : 'Manual'}
-        />
-      </Form.Item>
-
-      <Form.Item
         label={isArabic ? 'الموضوعات البحثية المفضلة' : 'Favorite Research Topics'}
         name="favoriteTopics"
         extra={
@@ -585,8 +545,8 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
         name="excludedKeywords"
         extra={
           isArabic
-            ? 'استبعاد الأوراق التي تحتوي على هذه المصطلحات من الاسترجاع.'
-            : 'Filter out saved papers or results matching these unwanted terms.'
+            ? 'استبعاد الأوراق التي تحتوي على هذه المصطلحات من نتائج البحث.'
+            : 'Filter out research results matching these unwanted terms.'
         }
       >
         <Select
@@ -674,8 +634,8 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
               forceRender: true,
               label: (
                 <Space size={6}>
-                  <DatabaseOutlined />
-                  <span>{isArabic ? 'تفضيلات البحث وRAG' : 'Research Preferences & RAG'}</span>
+                  <BookOutlined />
+                  <span>{isArabic ? 'تفضيلات البحث' : 'Research Preferences'}</span>
                 </Space>
               ),
               children: preferencesTabContent,

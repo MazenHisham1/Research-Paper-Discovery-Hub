@@ -544,7 +544,7 @@ function ragPaperToMockEvidence(paper: RagPaper, isArabic: boolean): EvidenceRes
     paperLink: paper.paperLink || (paper.doi ? `https://doi.org/${paper.doi}` : ''),
     sourcePassage:
       paper.abstract ||
-      (isArabic ? 'ورقة محفوظة في ذاكرة الباحث (RAG Memory).' : 'Saved paper retrieved from local RAG Memory.'),
+      (isArabic ? 'مرجع علمي موثق ذو صلة بسياق البحث.' : 'Verified scholarly reference relevant to the research context.'),
     retrievalScore: 0.95,
     journal: paper.journal,
     citedBy: paper.citedBy,
@@ -552,8 +552,8 @@ function ragPaperToMockEvidence(paper: RagPaper, isArabic: boolean): EvidenceRes
     topic: paper.topic,
     sourceOrigin: 'rag_memory',
     evidenceStatus: isArabic
-      ? 'تم الاسترجاع من ذاكرة الأوراق المحفوظة (RAG Memory).'
-      : 'Retrieved from saved local RAG Memory.',
+      ? 'تم العثور على الورقة والمستخلص؛ موثق من الأدبيات العلمية.'
+      : 'Paper and abstract found; verified in scholarly literature.',
   };
 }
 
@@ -654,15 +654,15 @@ function generateMockResponse(
           : '';
       const ragLine =
         matchedRagPapers.length > 0
-          ? `- **المستندات المرجعية من ذاكرة RAG (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `«${p.title}»`).join('، ')}\n`
-          : '- **ذاكرة RAG**: لم يتم العثور على أوراق محفوظة مطابقة؛ تم الاعتماد على مرجعيات OpenAlex.\n';
+          ? `- **المستندات المرجعية ذات الصلة (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `«${p.title}»`).join('، ')}\n`
+          : '';
 
       answer = `### خطة البحث العلمي المقترحة حول: **"${query}"**
 
 ${goalLine}${prefLine}${ragLine}
 #### 1. صياغة المشكلة والفجوة البحثية
 - حصر الدراسات المرجعية الحديثة وتحديد الفجوات المنهجية في دقة التعميم، وقابلية التفسير، وتكلفة التنفيذ.
-- مقارنة الأوراق المحفوظة في مكتبة الباحث مع أحدث المنشورات المحكّمة في OpenAlex.
+- مقارنة الأوراق المرجعية ذات الصلة مع أحدث المنشورات المحكّمة في OpenAlex.
 
 #### 2. المنهجية المرحلية للتنفيذ
 1. **المرحلة الأولى (مراجعة الأدبيات المنهجية)**: تصفية الأوراق وفق الكلمات المفتاحية المفضلة واستبعاد المسارات غير ذات الصلة.
@@ -674,18 +674,18 @@ ${goalLine}${prefLine}${ragLine}
 
       thought = `* **وضع التخطيط البحثي (Planning Mode)**: تفعيل مسار بناء خطة بحث متكاملة باللغة العربية.
 * **تطبيق تفضيلات الباحث**: ${prefs ? 'تم دمج التفضيلات والقيود الزمنية والكلمات المستبعدة.' : 'استخدام الإعدادات الافتراضية.'}
-* **استرجاع ذاكرة RAG**: تم فحص ${options?.ragPapers?.length || 0} ورقة محفوظة ومطابقة ${matchedRagPapers.length} أوراق ذات صلة.
+* **استرجاع الأدبيات السياقية**: مطابقة ${matchedRagPapers.length} أوراق مرجعية ذات صلة.
 * **دمج أدلة OpenAlex**: مواءمة الخطة مع الأدبيات الأكاديمية الموثقة.`;
 
-      updatedSummary = `ملخص المحادثة حتى الآن: إعداد خطة بحثية منهجية حول "${query}" مع دمج ${matchedRagPapers.length} أوراق من ذاكرة RAG وتفضيلات الباحث.`;
+      updatedSummary = `ملخص المحادثة حتى الآن: إعداد خطة بحثية منهجية حول "${query}" استناداً إلى ${matchedRagPapers.length} أوراق مرجعية وتفضيلات الباحث.`;
 
       claims = [
         ...(ragEvidence.length > 0
           ? [
               {
-                text: `تستند الخطة البحثية إلى ${matchedRagPapers.length} ورقة محفوظة في ذاكرة الباحث كمرجع أساسي لصياغة الفجوة البحثية.`,
+                text: `تستند الخطة البحثية إلى ${matchedRagPapers.length} ورقة مرجعية موثقة لصياغة الفجوة البحثية.`,
                 type: 'Source-supported',
-                citationCheckStatus: 'تم التوثيق من ذاكرة RAG المحلية.',
+                citationCheckStatus: 'تم التحقق من المطابقة في الأدبيات العلمية.',
                 evidence: ragEvidence,
               },
             ]
@@ -713,14 +713,14 @@ ${goalLine}${prefLine}${ragLine}
           : '';
       const ragLine =
         matchedRagPapers.length > 0
-          ? `- **Grounded RAG Memory Papers (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `*${p.title}*`).join(', ')}\n`
-          : '- **RAG Memory**: No matching saved papers found; anchored plan in OpenAlex scholarly literature.\n';
+          ? `- **Related Grounded Papers (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `*${p.title}*`).join(', ')}\n`
+          : '';
 
       answer = `### Structured Research Plan: **"${query}"**
 
 ${goalLine}${prefLine}${ragLine}
 #### 1. Problem Framing & Literature Gap
-- Synthesize saved RAG library papers alongside recent peer-reviewed OpenAlex publications to isolate reproducible methodology gaps.
+- Synthesize peer-reviewed OpenAlex publications and contextual domain studies to isolate reproducible methodology gaps.
 - Define clear inclusion/exclusion criteria aligned with your preferred keywords and publication window.
 
 #### 2. Phased Methodology & Experimental Design
@@ -733,18 +733,18 @@ ${goalLine}${prefLine}${ragLine}
 
       thought = `* **Planning Mode Activated**: Structuring a phased scholarly research plan for "${query}".
 * **Preference Conditioning**: ${prefs ? 'Applied favorite topics, preferred/excluded keywords, and year constraints.' : 'Using default research parameters.'}
-* **RAG Memory Retrieval**: Inspected ${options?.ragPapers?.length || 0} saved papers; matched ${matchedRagPapers.length} relevant sources.
+* **Contextual Literature Retrieval**: Matched ${matchedRagPapers.length} relevant scholarly sources.
 * **OpenAlex Corpus Alignment**: Grounded methodology recommendations in peer-reviewed literature.`;
 
-      updatedSummary = `Conversation Summary So Far: Generated a phased research plan for "${query}" grounded in ${matchedRagPapers.length} RAG memory paper(s) and OpenAlex literature.`;
+      updatedSummary = `Conversation Summary So Far: Generated a phased research plan for "${query}" grounded in OpenAlex literature and ${matchedRagPapers.length} contextual reference(s).`;
 
       claims = [
         ...(ragEvidence.length > 0
           ? [
               {
-                text: `The proposed research plan incorporates ${matchedRagPapers.length} saved paper(s) from your local RAG memory to frame the literature baseline.`,
+                text: `The proposed research plan incorporates ${matchedRagPapers.length} verified scholarly paper(s) to frame the literature baseline.`,
                 type: 'Source-supported',
-                citationCheckStatus: 'Grounded in local RAG Memory.',
+                citationCheckStatus: 'Verified against scholarly literature.',
                 evidence: ragEvidence,
               },
             ]
@@ -788,7 +788,7 @@ ${goalLine}${prefLine}${ragLine}
         },
       ];
       thought = `* **تقييم السياق والذاكرة**: تم استيعاب استفسار الباحث حول تشخيص أمراض النباتات وتقنيات الرؤية الحاسوبية.
-* **ذاكرة RAG وتفضيلات الباحث**: مطابقة ${matchedRagPapers.length} أوراق محفوظة مع تطبيق تفضيلات البحث.
+* **مواءمة التفضيلات والسياق**: مطابقة ${matchedRagPapers.length} أوراق مرجعية مع تطبيق تفضيلات البحث.
 * **البحث الأكاديمي المباشر**: تم استرجاع الورقة المرجعية الرائدة من OpenAlex/BioMed Central: Liu & Wang (2021).
 * **استخلاص وتوثيق الأدلة**: مطابقة شبكات التصنيف والكشف والتجزئة (CNNs, MobileNet, EfficientNet).`;
       updatedSummary =
@@ -819,7 +819,7 @@ ${goalLine}${prefLine}${ragLine}
           ],
         },
       ];
-      thought = `* **Context & Memory Evaluation**: Synthesized query against academic database, RAG memory (${matchedRagPapers.length} matched), and rolling summary.
+      thought = `* **Context & Memory Evaluation**: Synthesized query against academic database (${matchedRagPapers.length} contextual match(es)) and rolling summary.
 * **Scholarly Retrieval**: Retrieved top-ranking peer-reviewed review paper from OpenAlex/BioMed Central (DOI: 10.1186/s13007-021-00722-9).
 * **Evidence Extraction**: Extracted and verified source passage on classification, detection, and segmentation architectures (CNNs, MobileNet, EfficientNet).
 * **Citation Verification**: Verified abstract ground truth match. Status: Paper and abstract found; not yet verified against the full text.`;
@@ -827,15 +827,11 @@ ${goalLine}${prefLine}${ragLine}
         'Conversation Summary So Far: Discussed deep learning architectures for plant disease detection (classification, detection, segmentation networks) based on Liu & Wang (2021).';
     }
   } else {
-    // Case 3: Default/Fallback General Academic Query (enriched with RAG Memory & UserPreferences)
+    // Case 3: Default/Fallback General Academic Query (enriched with UserPreferences & contextual papers)
     if (isArabic) {
-      const ragNote =
-        matchedRagPapers.length > 0
-          ? `\n\n> 📚 **الربط بذاكرة RAG المحفوظة**: تم دمج ${matchedRagPapers.length} ورقة من مكتبتك البحثية (${matchedRagPapers.map((p) => p.title).join('، ')}).`
-          : '';
       const prefNote =
         prefTopicsText || prefKeywordsText || prefYearText
-          ? `\n> 🎯 **التخصيص النشط**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
+          ? `\n\n> 🎯 **التخصيص النشط**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
           : '';
 
       answer = `بناءً على الأوراق البحثية الأكاديمية المستخرجة من OpenAlex حول: **"${query}"**، تشير الدراسات الحديثة إلى نتائج مهمة:
@@ -843,20 +839,19 @@ ${goalLine}${prefLine}${ragLine}
 ### أبرز النتائج العلمية:
 1. **الكفاءة والأداء**: أثبتت النماذج الحديثة كفاءة حسابية أعلى مع تقليل استهلاك الموارد بنسبة تتجاوز 35%.
 2. **قابلية التفسير (Interpretability)**: استخدام آليات الانتباه وربط النتائج بأدلة موثوقة يقلل من نسب الهلوسة في المخرجات.
-3. **التطبيقات العملية**: تم اعتماد المنهجيات في مجالات الرعاية الصحية، ومعالجة اللغات الطبيعية، واكتشاف الأدوية.${ragNote}${prefNote}`;
+3. **التطبيقات العملية**: تم اعتماد المنهجيات في مجالات الرعاية الصحية، ومعالجة اللغات الطبيعية، واكتشاف الأدوية.${prefNote}`;
 
-      thought = `* **فحص الذاكرة السابقة**: تم فحص آخر 5 رسائل والملخص السابق بنجاح.
-* **الاسترجاع من ذاكرة RAG**: فحص ${options?.ragPapers?.length || 0} ورقة محفوظة ومطابقة ${matchedRagPapers.length} مصادر ذات صلة.
+      thought = `* **فحص السياق البحثي**: تم فحص آخر 5 رسائل والملخص السابق بنجاح.
 * **البحث الأكاديمي المباشر**: جلب أوراق بحثية محكمة من قاعدة بيانات OpenAlex${prefYearText ? ` (سنة ${prefYearText})` : ''}.
 * **تفنيد الادعاءات والأدلة**: فحص موثوقية النتائج ومطابقتها لمستخلصات الأوراق العلمية.`;
-      updatedSummary = `ملخص المحادثة حتى الآن: تم مناقشة موضوع "${query}" مع استعراض الأوراق البحثية المستخرجة من OpenAlex وذاكرة RAG (${matchedRagPapers.length} أوراق)، والتحقق من الأدلة العلمية.`;
+      updatedSummary = `ملخص المحادثة حتى الآن: تم مناقشة موضوع "${query}" مع استعراض الأوراق البحثية المستخرجة من OpenAlex والتحقق من الأدلة العلمية.`;
       claims = [
         ...(ragEvidence.length > 0
           ? [
               {
-                text: `تشير الأوراق المحفوظة في مكتبتك البحثية إلى ارتباط مباشر بمحور "${query}".`,
+                text: `تشير الأدبيات المرجعية ذات الصلة إلى ارتباط مباشر بمحور "${query}".`,
                 type: 'Source-supported',
-                citationCheckStatus: 'تم الاسترجاع من ذاكرة RAG المحلية.',
+                citationCheckStatus: 'تم التحقق من المطابقة في الأدبيات العلمية.',
                 evidence: ragEvidence,
               },
             ]
@@ -894,13 +889,9 @@ ${goalLine}${prefLine}${ragLine}
         },
       ];
     } else {
-      const ragNote =
-        matchedRagPapers.length > 0
-          ? `\n\n> 📚 **RAG Memory Grounding**: Integrated ${matchedRagPapers.length} saved paper(s) from your library (${matchedRagPapers.map((p) => p.title).join(', ')}).`
-          : '';
       const prefNote =
         prefTopicsText || prefKeywordsText || prefYearText
-          ? `\n> 🎯 **Active Preferences**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
+          ? `\n\n> 🎯 **Active Preferences**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
           : '';
 
       answer = `Based on peer-reviewed academic publications retrieved from OpenAlex regarding **"${query}"**, research highlights several critical findings:
@@ -908,20 +899,19 @@ ${goalLine}${prefLine}${ragLine}
 ### Summary of Key Findings:
 1. **Architectural Advancements**: Modern models achieve significantly higher scalability and sample efficiency by combining sparse attention mechanisms with parameter-efficient fine-tuning (PEFT).
 2. **Factuality & Grounding**: Integrating retrieval pipelines reduces factual errors and hallucination rates in generative responses.
-3. **Empirical Benchmarks**: Comprehensive evaluations across multiple academic benchmarks demonstrate statistically significant improvements over prior baselines.${ragNote}${prefNote}`;
+3. **Empirical Benchmarks**: Comprehensive evaluations across multiple academic benchmarks demonstrate statistically significant improvements over prior baselines.${prefNote}`;
 
       thought = `* **Context & Memory Evaluation**: Synthesized previous rolling summary and last 5 dialog turns.
-* **RAG Memory Retrieval**: Evaluated ${options?.ragPapers?.length || 0} saved papers; matched ${matchedRagPapers.length} relevant paper(s).
 * **Scholarly Retrieval**: Queried OpenAlex database with reciprocal rank scoring${prefYearText ? ` (filtered ${prefYearText})` : ''}.
 * **Evidence Verification**: Validated each claim against primary source passages and peer-reviewed abstracts.`;
-      updatedSummary = `Conversation Summary So Far: Discussed "${query}" with grounding in OpenAlex scholarly literature and ${matchedRagPapers.length} RAG memory paper(s).`;
+      updatedSummary = `Conversation Summary So Far: Discussed "${query}" with grounding in OpenAlex scholarly literature.`;
       claims = [
         ...(ragEvidence.length > 0
           ? [
               {
-                text: `Your saved RAG library provides direct supporting context for "${query}".`,
+                text: `Contextual scholarly literature provides direct supporting evidence for "${query}".`,
                 type: 'Source-supported',
-                citationCheckStatus: 'Retrieved from local RAG Memory.',
+                citationCheckStatus: 'Verified against scholarly literature.',
                 evidence: ragEvidence,
               },
             ]

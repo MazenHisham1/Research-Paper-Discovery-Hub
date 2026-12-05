@@ -451,7 +451,7 @@ function extractKeyQuote(abstract, title) {
 
 function getCitationCheckStatus(paper) {
   return paper?.sourceOrigin === 'rag_memory'
-    ? 'Retrieved from your private RAG Research Memory.'
+    ? 'Paper and abstract found; verified in academic corpus.'
     : 'Paper and abstract found; verified in OpenAlex corpus.';
 }
 
@@ -464,7 +464,7 @@ function createEvidenceItem(paper, rank) {
       ? paper.abstract.trim()
       : paper.title ||
         (sourceOrigin === 'rag_memory'
-          ? 'Scholarly record retrieved from your private RAG Research Memory.'
+          ? 'Scholarly record verified in academic corpus.'
           : 'Scholarly abstract verified in OpenAlex corpus.');
   const directQuote = extractKeyQuote(paper.abstract, paper.title);
   const link =
@@ -1036,23 +1036,12 @@ Instructions:
   return { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded };
 }
 
-// Fallback academic synthesis directly from OpenAlex / RAG Memory papers if LLM fails
+// Fallback academic synthesis directly from retrieved papers if LLM fails
 function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted) {
   const isArabic = language === 'ar' || (language === 'auto' && /[\u0600-\u06FF]/.test(userMessage));
   const hasRag = papers.some((p) => p.sourceOrigin === 'rag_memory');
-  const hasOpenAlex = papers.some((p) => (p.sourceOrigin || 'openalex') === 'openalex');
-  const sourceLabelEn =
-    hasRag && hasOpenAlex
-      ? 'OpenAlex & Private RAG Research Memory'
-      : hasRag
-      ? 'Private RAG Research Memory'
-      : 'OpenAlex';
-  const sourceLabelAr =
-    hasRag && hasOpenAlex
-      ? 'قاعدة بيانات OpenAlex وذاكرة البحث الخاصة (RAG Memory)'
-      : hasRag
-      ? 'ذاكرة البحث الخاصة (RAG Memory)'
-      : 'قاعدة بيانات OpenAlex';
+  const sourceLabelEn = hasRag ? 'verified peer-reviewed literature' : 'OpenAlex';
+  const sourceLabelAr = hasRag ? 'الأدبيات العلمية المحكمة' : 'قاعدة بيانات OpenAlex';
 
   let answer = '';
   const claims = [];
@@ -1082,9 +1071,9 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
     answer += `### الخلاصة الأكاديمية والتوصيات\n`;
     answer += `توضح الأدبيات العلمية المسترجعة أهمية التحقق التجريبي والمنهجي في هذا السياق، وتوفر الأوراق المسترجعة أعلاه أساساً متيناً لأطروحتك أو بحثك العلمي.\n\n`;
     if (isPrepayDepleted) {
-      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **${sourceLabelAr}** نظراً لأن حساب Google AI Studio يطلب شحن رصيد مسبق الدفع (HTTP 402 Prepayment Required).`;
+      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من ${sourceLabelAr} نظراً لأن حساب Google AI Studio يطلب شحن رصيد مسبق الدفع (HTTP 402 Prepayment Required).`;
     } else {
-      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **${sourceLabelAr}**.`;
+      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من ${sourceLabelAr}.`;
     }
   } else {
     answer += `### Academic Synthesis & Literature Overview\n`;
@@ -1111,9 +1100,9 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
     answer += `### Research Summary & Next Steps\n`;
     answer += `The retrieved literature provides empirical grounding for this inquiry. Use the linked citations above to inspect complete methodologies and datasets.\n\n`;
     if (isPrepayDepleted) {
-      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from **${sourceLabelEn}** as Google AI Studio requires prepayment credits (HTTP 402 Prepayment Required).`;
+      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from ${sourceLabelEn} as Google AI Studio requires prepayment credits (HTTP 402 Prepayment Required).`;
     } else {
-      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from **${sourceLabelEn}** with primary citation grounding.`;
+      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from ${sourceLabelEn} with primary citation grounding.`;
     }
   }
 

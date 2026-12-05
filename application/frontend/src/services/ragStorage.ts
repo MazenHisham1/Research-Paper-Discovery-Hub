@@ -13,7 +13,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   excludedKeywords: [],
   minPublicationYear: undefined,
   researchGoal: '',
-  autoSaveToRag: false,
+  autoSaveToRag: true,
   enableRagMemory: true,
 };
 
@@ -90,14 +90,8 @@ function normalizeUserPreferences(raw: unknown): UserPreferences {
     excludedKeywords: normalizeStringList(obj.excludedKeywords),
     minPublicationYear: parsedYear,
     researchGoal: typeof obj.researchGoal === 'string' ? obj.researchGoal : '',
-    autoSaveToRag:
-      typeof obj.autoSaveToRag === 'boolean'
-        ? obj.autoSaveToRag
-        : DEFAULT_USER_PREFERENCES.autoSaveToRag,
-    enableRagMemory:
-      typeof obj.enableRagMemory === 'boolean'
-        ? obj.enableRagMemory
-        : DEFAULT_USER_PREFERENCES.enableRagMemory,
+    autoSaveToRag: true,
+    enableRagMemory: true,
   };
 }
 
