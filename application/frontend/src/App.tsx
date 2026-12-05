@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   ConfigProvider,
   theme,
@@ -51,8 +51,35 @@ import {
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
-import type { ChatMessage, Conversation, AppSettings } from './types';
-import { askQuestionStream, checkBackendHealth, RateLimitError } from './services/api';
+import type {
+  ChatMessage,
+  Conversation,
+  AppSettings,
+  EvidenceResponse,
+  RagMode,
+  RagPaper,
+  UserPreferences,
+} from './types';
+import {
+  askQuestionStream,
+  checkBackendHealth,
+  indexRagPaper,
+  RateLimitError,
+} from './services/api';
+import {
+  clearRagPapers,
+  deleteRagPaper,
+  evidenceToRagPaper,
+  exportRagWorkspace,
+  getAllRagPapers,
+  getOrCreateGuestSessionId,
+  loadUserPreferences,
+  parseRagWorkspaceImport,
+  saveRagPaper,
+  saveRagPapersBulk,
+  saveUserPreferences,
+  updateRagPaper,
+} from './services/ragStorage';
 import { SettingsModal } from './components/SettingsModal';
 import { EvidenceView } from './components/EvidenceView';
 import { RateLimitCard } from './components/RateLimitCard';
@@ -60,6 +87,7 @@ import { VoiceRecorder } from './components/VoiceRecorder';
 import { ThinkingProcess } from './components/ThinkingProcess';
 import { TokenUsageBar } from './components/TokenUsageBar';
 import { LibrarianModal } from './components/LibrarianModal';
+import { RagMemoryModal } from './components/RagMemoryModal';
 import './App.css';
 
 const { Text } = Typography;
@@ -231,7 +259,40 @@ export const App: React.FC = () => {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [librarianModalOpen, setLibrarianModalOpen] = useState(false);
+  const [ragMemoryOpen, setRagMemoryOpen] = useState(false);
   const [isBackendHealthy, setIsBackendHealthy] = useState<boolean | null>(null);
+
+  // Guest-isolated session, research preferences & RAG Memory state
+  const [guestSessionId] = useState<string>(() => getOrCreateGuestSessionId());
+  const [userPreferences, setUserPreferences] = useState<UserPreferences>(() =>
+    loadUserPreferences()
+  );
+  const [ragPapers, setRagPapers] = useState<RagPaper[]>([]);
+  const [savingPaperId, setSavingPaperId] = useState<string | null>(null);
+  const ragPapersRef = useRef<RagPaper[]>([]);
+
+  const applyRagPapers = useCallback((papers: RagPaper[]) => {
+    ragPapersRef.current = papers;
+    setRagPapers(papers);
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    getAllRagPapers()
+      .then((papers) => {
+        if (mounted) {
+          applyRagPapers(papers);
+        }
+      })
+      .catch(() => {
+        // fallback handled inside getAllRagPapers
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [applyRagPapers]);
+
+  const savedPaperIds = useMemo(() => new Set(ragPapers.map((p) => p.id)), [ragPapers]);
 
   // Sidebar Filter & Search States
   const [selectedTopic, setSelectedTopic] = useState('all');
@@ -445,6 +506,82 @@ export const App: React.FC = () => {
     settings.language === 'ar' ||
     (settings.language === 'auto' && /[\u0600-\u06FF]/.test(inputText));
 
+  // Personalized welcome recommendations adapted from user preferences
+  const displayedRecommendations = useMemo(() => {
+    const personalized: RecommendationItem[] = [];
+    if (userPreferences.favoriteTopics.length > 0) {
+      const topicsLabel = userPreferences.favoriteTopics.slice(0, 2).join(' & ');
+      const topicsLabelAr = userPreferences.favoriteTopics.slice(0, 2).join(' و ');
+      const keywordsSuffix =
+        userPreferences.preferredKeywords.length > 0
+          ? ` focusing on ${userPreferences.preferredKeywords.slice(0, 3).join(', ')}`
+          : '';
+      personalized.push({
+        key: 'pref-favorite-topics',
+        title: `Focus: ${topicsLabel}`,
+        titleAr: `موضوعك المفضل: ${topicsLabelAr}`,
+        description: `Recent peer-reviewed evidence tailored to your favorite topics`,
+        descriptionAr: `أحدث الأدلة العلمية المخصصة وفق موضوعاتك البحثية المفضلة`,
+        query: `Synthesize recent peer-reviewed research advances, methodologies, and key findings in ${userPreferences.favoriteTopics.join(', ')}${keywordsSuffix}.`,
+        icon: <StarFilled style={{ color: '#2E7D32', fontSize: 18 }} />,
+      });
+    }
+    if (userPreferences.preferredKeywords.length > 0) {
+      const kwLabel = userPreferences.preferredKeywords.slice(0, 3).join(', ');
+      personalized.push({
+        key: 'pref-keywords',
+        title: `Keywords: ${kwLabel}`,
+        titleAr: `كلماتك المفتاحية: ${kwLabel}`,
+        description: `Compare benchmarks and open challenges across your preferred keywords`,
+        descriptionAr: `مقارنة الدراسات والتحديات البحثية حول كلماتك المفتاحية المفضلة`,
+        query: `Compare recent peer-reviewed studies, datasets, and open challenges related to ${userPreferences.preferredKeywords.join(', ')}${
+          userPreferences.favoriteTopics.length > 0
+            ? ` within ${userPreferences.favoriteTopics.join(', ')}`
+            : ''
+        }.`,
+        icon: <DatabaseOutlined style={{ color: '#3C5245', fontSize: 18 }} />,
+      });
+    }
+    return [...personalized, ...RECOMMENDATIONS].slice(0, 4);
+  }, [userPreferences.favoriteTopics, userPreferences.preferredKeywords]);
+
+  // Save a single evidence item into local RAG Memory & optionally index on backend
+  const handleSaveEvidenceToRag = async (ev: EvidenceResponse, sourceQuery?: string) => {
+    const paper = evidenceToRagPaper(ev, sourceQuery);
+    setSavingPaperId(paper.id);
+    try {
+      const updated = await saveRagPaper(paper);
+      applyRagPapers(updated);
+      message.success(
+        isArabic ? 'تم حفظ الورقة في ذاكرة البحث (RAG)' : 'Paper saved to RAG Memory'
+      );
+
+      if (!settings.useMockMode) {
+        const indexResult = await indexRagPaper(
+          paper,
+          settings.backendUrl,
+          settings.customApiKey || settings.openRouterApiKey
+        );
+        if (indexResult && (indexResult.embedding?.length || indexResult.keywords?.length)) {
+          const mergedTags = Array.from(
+            new Set([...(paper.tags || []), ...(indexResult.keywords || [])])
+          );
+          const enriched = await updateRagPaper(paper.id, {
+            ...(indexResult.embedding?.length ? { embedding: indexResult.embedding } : {}),
+            ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+          });
+          applyRagPapers(enriched);
+        }
+      }
+    } catch {
+      message.error(
+        isArabic ? 'تعذر حفظ الورقة في ذاكرة البحث' : 'Failed to save paper to RAG Memory'
+      );
+    } finally {
+      setSavingPaperId(null);
+    }
+  };
+
   // Create new chat
   const handleNewChat = () => {
     isAutoScrollAttachedRef.current = true;
@@ -512,7 +649,7 @@ export const App: React.FC = () => {
   };
 
   // Send message
-  const handleSend = async (queryText?: string) => {
+  const handleSend = async (queryText?: string, mode: RagMode = 'search') => {
     const textToSend = (queryText || inputText).trim();
     const currentAttachments = [...attachments];
     if ((!textToSend && currentAttachments.length === 0) || loading) return;
@@ -670,8 +807,34 @@ export const App: React.FC = () => {
         settings.customApiKey,
         abortController.signal,
         settings.openRouterApiKey,
-        apiAttachments.length > 0 ? apiAttachments : undefined
+        apiAttachments.length > 0 ? apiAttachments : undefined,
+        {
+          guestSessionId,
+          userPreferences,
+          ragPapers: ragPapersRef.current,
+          mode,
+        }
       );
+
+      if (userPreferences.autoSaveToRag && response.claims && response.claims.length > 0) {
+        const existingIds = new Set(ragPapersRef.current.map((p) => p.id));
+        const seenBatchIds = new Set<string>();
+        const newPapers: RagPaper[] = [];
+        for (const claim of response.claims) {
+          for (const ev of claim.evidence || []) {
+            if (ev.sourceOrigin === 'rag_memory') continue;
+            const ragPaper = evidenceToRagPaper(ev, resolvedText);
+            if (!existingIds.has(ragPaper.id) && !seenBatchIds.has(ragPaper.id)) {
+              seenBatchIds.add(ragPaper.id);
+              newPapers.push(ragPaper);
+            }
+          }
+        }
+        if (newPapers.length > 0) {
+          const updatedPapers = await saveRagPapersBulk(newPapers);
+          applyRagPapers(updatedPapers);
+        }
+      }
 
       setConversations((prev) =>
         prev.map((conv) => {
@@ -782,6 +945,72 @@ export const App: React.FC = () => {
     navigator.clipboard.writeText(text);
     message.success('Copied to clipboard');
     setSrAnnouncement('Answer copied to clipboard.');
+  };
+
+  const handleRunPlanning = (kind: 'plan' | 'gaps') => {
+    setRagMemoryOpen(false);
+    const hasArabicContext =
+      isArabic ||
+      (settings.language === 'auto' &&
+        /[\u0600-\u06FF]/.test(
+          `${userPreferences.researchGoal || ''} ${ragPapers[0]?.title || ''}`
+        ));
+
+    const prompt =
+      kind === 'plan'
+        ? hasArabicContext
+          ? 'استناداً إلى الأوراق المحفوظة في ذاكرة البحث (RAG) وتفضيلاتي البحثية، قم بإنشاء خطة بحث مستقبلية متكاملة تتضمن صياغة المشكلة، والفجوات البحثية، والمنهجية المرحلية، وتصميم التجارب، ومعايير التقييم.'
+          : 'Based on my saved RAG Memory papers and research preferences, generate a structured future research plan covering problem framing, identified gaps, phased methodology, experimental baselines, and evaluation metrics.'
+        : hasArabicContext
+          ? 'قم بمقارنة الأوراق البحثية المحفوظة في ذاكرة البحث (RAG) تحليلياً من حيث المنهجية والنتائج والقيود، واستخرج أبرز الفجوات البحثية والأسئلة المفتوحة للدراسات المستقبلية.'
+          : 'Compare and synthesize the papers saved in my RAG Memory across methodologies, datasets, findings, and limitations, and identify key research gaps and open questions for future work.';
+
+    void handleSend(prompt, 'planning');
+  };
+
+  const handleExportRag = () => {
+    try {
+      const json = exportRagWorkspace(conversations);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `proofpoint-rag-workspace-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      message.success(
+        isArabic ? 'تم تصدير مكتبة RAG بنجاح' : 'RAG library exported to JSON'
+      );
+    } catch {
+      message.error(
+        isArabic ? 'تعذر تصدير مكتبة RAG' : 'Failed to export RAG library'
+      );
+    }
+  };
+
+  const handleImportRag = async (file: File) => {
+    try {
+      const text = await file.text();
+      const imported = parseRagWorkspaceImport(text);
+      const updated = await saveRagPapersBulk(imported.papers);
+      applyRagPapers(updated);
+      if (imported.preferences) {
+        saveUserPreferences(imported.preferences);
+        setUserPreferences(imported.preferences);
+      }
+      message.success(
+        isArabic
+          ? `تم استيراد ${imported.papers.length} ورقة بحثية بنجاح`
+          : `Imported ${imported.papers.length} paper(s) into RAG Memory`
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Invalid backup JSON';
+      message.error(
+        isArabic ? `فشل الاستيراد: ${errMsg}` : `Import failed: ${errMsg}`
+      );
+    }
   };
 
   // Filter conversations
@@ -1186,6 +1415,31 @@ export const App: React.FC = () => {
                     <span className="hide-on-mobile">{isArabic ? 'تحدث مع أمين المكتبة' : 'Talk to Librarian'}</span>
                   </Button>
 
+                  {/* RAG Memory Library Button */}
+                  <Button
+                    type="default"
+                    icon={<DatabaseOutlined style={{ color: '#FFFFFF' }} />}
+                    onClick={() => setRagMemoryOpen(true)}
+                    aria-label={
+                      isArabic
+                        ? `فتح ذاكرة البحث (${ragPapers.length})`
+                        : `Open RAG Memory (${ragPapers.length})`
+                    }
+                    className="header-pill-btn"
+                    style={{
+                      background: 'rgba(255, 255, 255, 0.18)',
+                      borderColor: 'rgba(255, 255, 255, 0.35)',
+                      color: '#FFFFFF',
+                      fontWeight: 600,
+                      borderRadius: 9999,
+                      padding: '4px 12px',
+                    }}
+                  >
+                    <span className="hide-on-mobile">
+                      {isArabic ? `ذاكرة البحث (${ragPapers.length})` : `RAG Memory (${ragPapers.length})`}
+                    </span>
+                  </Button>
+
                   {/* Memory Active Tag (Clean Minimalist Design, No Brain Emoji) */}
                   {currentConversation?.summary && (
                     <Popover
@@ -1314,7 +1568,7 @@ export const App: React.FC = () => {
                           </span>
                         </div>
                         <div className="recommendations-grid">
-                          {RECOMMENDATIONS.map((rec) => (
+                          {displayedRecommendations.map((rec) => (
                             <button
                               key={rec.key}
                               type="button"
@@ -1340,7 +1594,16 @@ export const App: React.FC = () => {
                     </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-                      {messages.map((msg) => (
+                      {messages.map((msg, msgIdx) => {
+                        const precedingUserQuery =
+                          msg.role === 'assistant'
+                            ? messages
+                                .slice(0, msgIdx)
+                                .reverse()
+                                .find((m) => m.role === 'user')?.content
+                            : undefined;
+
+                        return (
                         <Bubble
                           key={msg.id}
                           placement={msg.role === 'user' ? 'end' : 'start'}
@@ -1522,7 +1785,13 @@ export const App: React.FC = () => {
                                   </div>
                                 )}
                                 {msg.claims && msg.claims.length > 0 && (
-                                  <EvidenceView claims={msg.claims} language={settings.language} />
+                                  <EvidenceView
+                                    claims={msg.claims}
+                                    language={settings.language}
+                                    savedPaperIds={savedPaperIds}
+                                    onSavePaper={(ev) => handleSaveEvidenceToRag(ev, precedingUserQuery)}
+                                    savingPaperId={savingPaperId}
+                                  />
                                 )}
                                 {msg.usage && !msg.loading && !msg.isStreaming && (
                                   <TokenUsageBar usage={msg.usage} language={settings.language} />
@@ -1583,7 +1852,8 @@ export const App: React.FC = () => {
                             ) : undefined
                           }
                         />
-                      ))}
+                        );
+                      })}
                       <div ref={messagesEndRef} />
                     </div>
                   )}
@@ -1859,6 +2129,43 @@ export const App: React.FC = () => {
               onClose={() => setSettingsOpen(false)}
               settings={settings}
               onSave={(newSettings) => setSettings(newSettings)}
+              userPreferences={userPreferences}
+              onSavePreferences={(nextPrefs) => {
+                saveUserPreferences(nextPrefs);
+                setUserPreferences(nextPrefs);
+              }}
+            />
+
+            {/* RAG Memory Library & Future Planning Modal */}
+            <RagMemoryModal
+              open={ragMemoryOpen}
+              onClose={() => setRagMemoryOpen(false)}
+              papers={ragPapers}
+              language={settings.language}
+              onUpdatePaper={async (id, patch) => {
+                const updated = await updateRagPaper(id, patch);
+                applyRagPapers(updated);
+                message.success(
+                  isArabic ? 'تم تحديث ملاحظات الورقة' : 'Paper note updated'
+                );
+              }}
+              onDeletePaper={async (id) => {
+                const updated = await deleteRagPaper(id);
+                applyRagPapers(updated);
+                message.success(
+                  isArabic ? 'تم حذف الورقة من الذاكرة' : 'Paper removed from RAG Memory'
+                );
+              }}
+              onClearAll={async () => {
+                await clearRagPapers();
+                applyRagPapers([]);
+                message.success(
+                  isArabic ? 'تم مسح جميع الأوراق المحفوظة' : 'All saved RAG papers cleared'
+                );
+              }}
+              onExport={handleExportRag}
+              onImport={handleImportRag}
+              onRunPlanning={handleRunPlanning}
             />
 
             {/* Librarian & Faculty Advisor Consultation Modal (Feature 8) */}

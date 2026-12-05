@@ -1,6 +1,18 @@
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'url';
+import {
+  ARABIC_ACADEMIC_DICT,
+  correctAcademicTypos,
+  retrieveFromRagMemory,
+  buildPreferenceAwareQuery,
+  rerankOpenAlexPapers,
+  computeTextEmbedding,
+  extractPaperKeywords,
+  isPlanningIntent,
+  sanitizeRagPapers,
+} from './ragMemory.mjs';
 
 // Load .env or .env.local from multiple possible locations
 function loadEnv() {
@@ -261,45 +273,6 @@ function reconstructAbstract(invertedIndex) {
   return wordPositions.map((item) => item.word).join(' ');
 }
 
-// Clean common phonetic/speech-to-text typos in academic queries
-function correctAcademicTypos(text) {
-  if (!text) return '';
-  return text
-    .replace(/\b(peak|pick|peek)\s+colony\b/gi, 'bee colony')
-    .replace(/\bartificial\s+(peak|pick|peek)\b/gi, 'artificial bee')
-    .replace(/\babc\s+algorithm\b/gi, 'artificial bee colony algorithm')
-    .replace(/\bpso\s+algorithm\b/gi, 'particle swarm optimization')
-    .replace(/\bconvolution\s+neural\b/gi, 'convolutional neural')
-    .replace(/\bsupport\s+vector\s+(machine)?\b/gi, 'support vector machine');
-}
-
-// Map Arabic academic concepts to authoritative English academic terminology
-const ARABIC_ACADEMIC_DICT = [
-  { pattern: /(خوارزمية|خوارزميات)\s+(مستعمرة\s+)?(النحل|نحل)(\s+الاصطناعي)?/i, en: 'artificial bee colony' },
-  { pattern: /(مستعمرة\s+النحل|نحل\s+اصطناعي|النحل\s+الاصطناعي)/i, en: 'artificial bee colony' },
-  { pattern: /(اتخاذ\s+القرار|اتخاذ\s+القرارات|صنع\s+القرار)/i, en: 'decision making' },
-  { pattern: /(التعلم\s+العميق|تعلم\s+عميق)/i, en: 'deep learning' },
-  { pattern: /(تعلم\s+الآلة|التعلم\s+الآلي)/i, en: 'machine learning' },
-  { pattern: /(الشبكات\s+العصبية|شبكة\s+عصبية|شبكات\s+عصبية)/i, en: 'neural networks' },
-  { pattern: /(الرؤية\s+الحاسوبية|رؤية\s+كمبيوتر)/i, en: 'computer vision' },
-  { pattern: /(الذكاء\s+الاصطناعي|ذكاء\s+اصطناعي)/i, en: 'artificial intelligence' },
-  { pattern: /(معالجة\s+اللغات\s+الطبيعية|معالجة\s+اللغة)/i, en: 'natural language processing' },
-  { pattern: /(الخوارزميات\s+الجينية|خوارزمية\s+جينية)/i, en: 'genetic algorithm' },
-  { pattern: /(حشد\s+الجسيمات|سرب\s+الجسيمات)/i, en: 'particle swarm optimization' },
-  { pattern: /(الأمثلة|الاستمثال|التحسين)/i, en: 'optimization' },
-  { pattern: /(أمراض\s+النبات|أمراض\s+النباتات)/i, en: 'plant disease detection' },
-  { pattern: /(تصنيف\s+الصور|تصنيف)/i, en: 'image classification' },
-  { pattern: /(تجزئة\s+الصور|تجزئة)/i, en: 'image segmentation' },
-  { pattern: /(كشف\s+الأشياء|كشف|اكتشاف)/i, en: 'object detection' },
-  { pattern: /(المدن\s+الذكية|مدينة\s+ذكية)/i, en: 'smart cities' },
-  { pattern: /(الحوسبة\s+السحابية|سحابية)/i, en: 'cloud computing' },
-  { pattern: /(إنترنت\s+الأشياء)/i, en: 'internet of things' },
-  { pattern: /(سلسلة\s+الكتل|بلوك\s+تشين)/i, en: 'blockchain' },
-  { pattern: /(الأمن\s+السيبراني|أمن\s+المعلومات)/i, en: 'cybersecurity' },
-  { pattern: /(الرعاية\s+الصحية|تشخيص\s+طبي)/i, en: 'healthcare medical diagnosis' },
-  { pattern: /(شركات|مؤسسات|شركات\s+كبيرة)/i, en: 'enterprise organizations' },
-];
-
 function extractAcademicSearchTerms(userMessage) {
   const clean = userMessage.trim();
   const typoFixed = correctAcademicTypos(clean);
@@ -349,12 +322,17 @@ function extractAcademicSearchTerms(userMessage) {
   };
 }
 
-async function fetchOpenAlexSingle(searchQuery, signal) {
+async function fetchOpenAlexSingle(searchQuery, signal, options = {}) {
   if (!searchQuery || !searchQuery.trim()) return [];
   const apiKeyParam = OPENALEX_API_KEY ? `&api_key=${encodeURIComponent(OPENALEX_API_KEY)}` : '';
+  const minYearNum = Number(options?.minPublicationYear);
+  const yearFilterParam =
+    Number.isFinite(minYearNum) && minYearNum >= 1900 && minYearNum <= 2100
+      ? `&filter=publication_year:>=${Math.trunc(minYearNum)}`
+      : '';
   const url = `https://api.openalex.org/works?search=${encodeURIComponent(
     searchQuery.trim()
-  )}&per-page=5&select=id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,open_access,cited_by_count,primary_topic${apiKeyParam}`;
+  )}&per-page=5&select=id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,open_access,cited_by_count,primary_topic${yearFilterParam}${apiKeyParam}`;
 
   const res = await fetch(url, {
     signal,
@@ -378,34 +356,49 @@ async function fetchOpenAlexSingle(searchQuery, signal) {
       oaUrl: item.open_access?.oa_url || '',
       citedBy: typeof item.cited_by_count === 'number' ? item.cited_by_count : 0,
       topic: item.primary_topic?.display_name || '',
+      sourceOrigin: 'openalex',
     };
   });
 }
 
-async function searchOpenAlex(userQuery, signal) {
+async function searchOpenAlex(userQuery, signal, preferences = null) {
   try {
     const { tier1, tier2, tier3 } = extractAcademicSearchTerms(userQuery);
-    console.log(`OpenAlex Multi-Tier Search: tier1="${tier1}", tier2="${tier2}", tier3="${tier3}"`);
+    const { extraTerms, minPublicationYear } = buildPreferenceAwareQuery(userQuery, preferences);
+    const searchOptions = minPublicationYear ? { minPublicationYear } : {};
+    const enhancedTier1 =
+      tier1 && extraTerms.length > 0
+        ? `${tier1} ${extraTerms.slice(0, 2).join(' ')}`.trim()
+        : tier1;
 
-    // Tier 1: Targeted keyword / phrase search
+    console.log(
+      `OpenAlex Multi-Tier Search: tier1="${enhancedTier1}", tier2="${tier2}", tier3="${tier3}", minYear=${minPublicationYear ?? 'none'}`
+    );
+
+    // Tier 1: Targeted keyword / phrase search (gently preference-enhanced)
     let results = [];
-    if (tier1) {
-      results = await fetchOpenAlexSingle(tier1, signal);
+    if (enhancedTier1) {
+      results = await fetchOpenAlexSingle(enhancedTier1, signal, searchOptions);
+    }
+
+    // Fallback to unexpanded Tier 1 if extra preference terms yielded 0 results
+    if ((!results || results.length === 0) && tier1 && tier1 !== enhancedTier1) {
+      results = await fetchOpenAlexSingle(tier1, signal, searchOptions);
     }
 
     // Tier 2: Broader key concept fallback if 0 results
     if ((!results || results.length === 0) && tier2 && tier2 !== tier1) {
       console.log(`OpenAlex Tier 1 yielded 0 results. Fallback to Tier 2: "${tier2}"`);
-      results = await fetchOpenAlexSingle(tier2, signal);
+      results = await fetchOpenAlexSingle(tier2, signal, searchOptions);
     }
 
     // Tier 3: Cleaned text fallback if still 0 results
     if ((!results || results.length === 0) && tier3 && tier3 !== tier1 && tier3 !== tier2) {
       console.log(`OpenAlex Tier 2 yielded 0 results. Fallback to Tier 3: "${tier3}"`);
-      results = await fetchOpenAlexSingle(tier3, signal);
+      results = await fetchOpenAlexSingle(tier3, signal, searchOptions);
     }
 
-    return results;
+    return rerankOpenAlexPapers(results, preferences);
   } catch (err) {
     if (err.name === 'AbortError') {
       console.log('OpenAlex search was aborted by client cancellation.');
@@ -456,12 +449,23 @@ function extractKeyQuote(abstract, title) {
   return sentences.slice(0, 2).join(' ');
 }
 
+function getCitationCheckStatus(paper) {
+  return paper?.sourceOrigin === 'rag_memory'
+    ? 'Retrieved from your private RAG Research Memory.'
+    : 'Paper and abstract found; verified in OpenAlex corpus.';
+}
+
 function createEvidenceItem(paper, rank) {
+  const sourceOrigin = paper.sourceOrigin || 'openalex';
+  const citationCheckStatus = getCitationCheckStatus({ sourceOrigin });
   const authorsStr = formatPaperAuthors(paper.authors);
   const passage =
     paper.abstract && paper.abstract.trim()
       ? paper.abstract.trim()
-      : paper.title || 'Scholarly abstract verified in OpenAlex corpus.';
+      : paper.title ||
+        (sourceOrigin === 'rag_memory'
+          ? 'Scholarly record retrieved from your private RAG Research Memory.'
+          : 'Scholarly abstract verified in OpenAlex corpus.');
   const directQuote = extractKeyQuote(paper.abstract, paper.title);
   const link =
     paper.paperLink ||
@@ -486,6 +490,8 @@ function createEvidenceItem(paper, rank) {
     paperLink: link,
     retrievalScore: Number((1.0 / (rank + 1)).toFixed(2)),
     evidenceStatus: 'verified',
+    sourceOrigin,
+    citationCheckStatus,
     searchRank: rank + 1,
     quote: directQuote,
     quoteLocation: locationDescriptors[rank % locationDescriptors.length],
@@ -567,17 +573,20 @@ function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto'
       // Claims that do not match a retrieved paper are dropped (never paired with an arbitrary paper).
 
       if (claimText && evidenceList.length > 0) {
+        const primaryOrigin = evidenceList.some((e) => e.sourceOrigin === 'rag_memory')
+          ? 'rag_memory'
+          : 'openalex';
         mappedClaims.push({
           text: claimText,
           type: claimType,
-          citationCheckStatus: 'Paper and abstract found; verified in OpenAlex corpus.',
+          citationCheckStatus: getCitationCheckStatus({ sourceOrigin: primaryOrigin }),
           evidence: evidenceList,
         });
       }
     }
   }
 
-  // 2. Guarantee EVERY retrieved paper from OpenAlex is converted into a structured claim!
+  // 2. Guarantee EVERY retrieved paper from OpenAlex or RAG memory is converted into a structured claim!
   papers.forEach((paper, rank) => {
     if (!matchedPaperIds.has(paper.id)) {
       const authorsBrief =
@@ -595,7 +604,7 @@ function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto'
       mappedClaims.push({
         text: claimStatement,
         type: 'empirical',
-        citationCheckStatus: 'Paper and abstract found; verified in OpenAlex corpus.',
+        citationCheckStatus: getCitationCheckStatus(paper),
         evidence: [createEvidenceItem(paper, rank)],
       });
       matchedPaperIds.add(paper.id);
@@ -854,6 +863,82 @@ function cleanFinalAnswer(text) {
 
 // ===== GUARDRAILS END ===========================================================
 
+function formatPreferencesPromptSection(userPreferences) {
+  if (!userPreferences || typeof userPreferences !== 'object') return '';
+  const details = {};
+  if (Array.isArray(userPreferences.favoriteTopics) && userPreferences.favoriteTopics.length > 0) {
+    details.favoriteTopics = userPreferences.favoriteTopics;
+  }
+  if (Array.isArray(userPreferences.preferredKeywords) && userPreferences.preferredKeywords.length > 0) {
+    details.preferredKeywords = userPreferences.preferredKeywords;
+  }
+  if (Array.isArray(userPreferences.excludedKeywords) && userPreferences.excludedKeywords.length > 0) {
+    details.excludedKeywords = userPreferences.excludedKeywords;
+  }
+  if (Number.isFinite(Number(userPreferences.minPublicationYear))) {
+    details.minPublicationYear = Math.trunc(Number(userPreferences.minPublicationYear));
+  }
+  if (typeof userPreferences.researchGoal === 'string' && userPreferences.researchGoal.trim()) {
+    details.researchGoal = userPreferences.researchGoal.trim().slice(0, 500);
+  }
+  if (Object.keys(details).length === 0) return '';
+  return `[User Research Preferences & Goals]:\n${JSON.stringify(details, null, 2)}\n\n`;
+}
+
+function formatRagMemoryPromptSection(ragResults) {
+  if (!Array.isArray(ragResults) || ragResults.length === 0) return '';
+  const items = ragResults.map((r) => ({
+    id: r.paper.id,
+    title: r.paper.title,
+    year: r.paper.year,
+    topic: r.paper.topic,
+    tags: r.paper.tags,
+    userNote: r.paper.userNote,
+    abstract: r.paper.abstract ? r.paper.abstract.substring(0, 450) : '',
+    matchedKeywords: r.matchedKeywords || [],
+    relevanceScore: r.score,
+  }));
+  return `[Private RAG Memory — Saved Papers]:\n${JSON.stringify(items, null, 2)}\n\n`;
+}
+
+function formatGraphSummaryPromptSection(graphSummary) {
+  if (!graphSummary || typeof graphSummary !== 'object') return '';
+  const hasConcepts = Array.isArray(graphSummary.sharedConcepts) && graphSummary.sharedConcepts.length > 0;
+  const hasConnections = Array.isArray(graphSummary.topConnections) && graphSummary.topConnections.length > 0;
+  if (!hasConcepts && !hasConnections) return '';
+  return `[Saved Paper Connections (Concept Graph)]:\n${JSON.stringify(
+    {
+      nodeCount: graphSummary.nodeCount || 0,
+      edgeCount: graphSummary.edgeCount || 0,
+      sharedConcepts: graphSummary.sharedConcepts || [],
+      topConnections: graphSummary.topConnections || [],
+    },
+    null,
+    2
+  )}\n\n`;
+}
+
+function buildPlanningPromptInstruction(isPlanning, resolvedLang) {
+  if (!isPlanning) return '';
+  if (resolvedLang === 'ar') {
+    return (
+      '\n10. وضع التخطيط البحثي المستقبلي (Future Planning Mode): ' +
+      'قم بدمج الأدلة من الأوراق المحفوظة والمسترجعة فقط دون اختلاق أي مصادر خارجية، ونظم الإجابة بوضوح في أقسام تشمل: ' +
+      '(أ) مقارنة المنهجيات والنتائج (Methodology Comparison)، ' +
+      '(ب) الفجوات البحثية القائمة (Research Gaps)، و' +
+      '(ج) خارطة طريق مرحلية والتجارب/الخطوات المستقبلية المقترحة (Phased Roadmap & Next Experiments) مع ربط كل توصية بمعرفات الأوراق الموثقة.'
+    );
+  }
+  return (
+    '\n10. Future Research Planning Mode: ' +
+    'Synthesize strictly across the provided saved and retrieved papers without inventing external sources. ' +
+    'Structure the answer clearly into: ' +
+    '(a) Methodology Comparison across the sources, ' +
+    '(b) Identified Research Gaps grounded in the corpus, and ' +
+    '(c) A Phased Future Research Roadmap & Next Experiments citing the exact provided paper IDs.'
+  );
+}
+
 function buildPrompt({
   userMessage,
   language,
@@ -861,9 +946,13 @@ function buildPrompt({
   chatSummary,
   recentHistory,
   attachments,
+  userPreferences = null,
+  ragResults = [],
+  graphSummary = null,
+  isPlanning = false,
 }) {
   const resolvedLang = detectLanguage(userMessage, language);
-  const isGrounded = papers && papers.length > 0;
+  const isGrounded = (papers && papers.length > 0) || (ragResults && ragResults.length > 0);
   const attachmentsContext = extractAttachmentsContext(attachments);
 
   const trimmedSummary = chatSummary
@@ -878,7 +967,7 @@ function buildPrompt({
           .join('\n\n')
       : 'None';
 
-  const papersContext = isGrounded
+  const papersContext = isGrounded && papers && papers.length > 0
     ? JSON.stringify(
         papers.map((p) => ({
           id: p.id,
@@ -888,15 +977,21 @@ function buildPrompt({
           abstract: p.abstract ? p.abstract.substring(0, 450) : '',
           doi: p.doi,
           paperLink: p.paperLink,
+          sourceOrigin: p.sourceOrigin || 'openalex',
         })),
         null,
         2
       )
     : 'None';
 
+  const preferencesSection = formatPreferencesPromptSection(userPreferences);
+  const ragMemorySection = formatRagMemoryPromptSection(ragResults);
+  const graphSummarySection = formatGraphSummaryPromptSection(graphSummary);
+  const planningInstruction = buildPlanningPromptInstruction(isPlanning, resolvedLang);
+
   const sentenceLimit = detectSentenceLimit(userMessage);
   const sourceRule = isGrounded
-    ? 'Ground every claim in the retrieved papers above and cite them by title and author/year. Use ONLY the retrieved papers as sources: never add, invent, or substitute papers, authors, DOIs or statistics from your own knowledge. If a retrieved paper is not relevant to the question, do not cite it and say so.'
+    ? 'Ground every claim in the retrieved/saved papers above and cite them by title and author/year. Use ONLY the provided papers as sources: never add, invent, or substitute papers, authors, DOIs or statistics from your own knowledge. If a provided paper is not relevant to the question, do not cite it and say so.'
     : 'No papers were retrieved. Do not cite or list any papers, authors, DOIs or statistics. If the question needs sources, say that no relevant papers were retrieved and offer to search again with a different query.';
   const formatRule = sentenceLimit
     ? `Format requirement (overrides item 1 where they conflict): respond with exactly ${sentenceLimit} sentence${sentenceLimit > 1 ? 's' : ''} of plain prose, each under 30 words, with no headings, lists or tables.`
@@ -909,7 +1004,7 @@ Use clear and engaging Markdown formatting (headings, bullet points, bold key te
 
 ${trimmedSummary ? `[Previous Conversation Long-Term Summary]:\n${trimmedSummary}\n` : ''}
 ${historyText !== 'None' ? `[Recent Dialogue History (Last 5 Messages)]:\n${historyText}\n` : ''}
-${attachmentsContext ? `[User Attached Files & Documents]:\n${attachmentsContext}\n\n` : ''}[Retrieved Academic Papers from OpenAlex]:
+${attachmentsContext ? `[User Attached Files & Documents]:\n${attachmentsContext}\n\n` : ''}${preferencesSection}${ragMemorySection}${graphSummarySection}[Retrieved Academic Papers from OpenAlex]:
 ${papersContext}
 
 [Current Student Question]:
@@ -924,7 +1019,7 @@ Instructions:
 6. Do NOT write a summary of the conversation in the visible answer. The summary belongs only in the "updatedSummary" field of the metadata block (concise, max 10,000 tokens).
 7. If you must decline a request, say briefly what you cannot help with (name the specific action requested), do not mention unrelated harms, do not add citations or references, and do not comment on earlier messages.
 8. ${formatRule}
-9. At the very end of your response, output the metadata block formatted EXACTLY as shown below, as valid JSON between the markers <<<METADATA>>> and <<<END_METADATA>>>. Include at least one claim whenever papers were retrieved, and copy each paperId exactly from the retrieved papers.
+9. At the very end of your response, output the metadata block formatted EXACTLY as shown below, as valid JSON between the markers <<<METADATA>>> and <<<END_METADATA>>>. Include at least one claim whenever papers were retrieved, and copy each paperId exactly from the retrieved papers.${planningInstruction}
 <<<METADATA>>>
 {
     "updatedSummary": "A concise overwritten summary of the entire conversation so far",
@@ -941,15 +1036,30 @@ Instructions:
   return { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded };
 }
 
-// Fallback academic synthesis directly from OpenAlex papers if Gemini API hits 402/429
+// Fallback academic synthesis directly from OpenAlex / RAG Memory papers if LLM fails
 function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted) {
   const isArabic = language === 'ar' || (language === 'auto' && /[\u0600-\u06FF]/.test(userMessage));
+  const hasRag = papers.some((p) => p.sourceOrigin === 'rag_memory');
+  const hasOpenAlex = papers.some((p) => (p.sourceOrigin || 'openalex') === 'openalex');
+  const sourceLabelEn =
+    hasRag && hasOpenAlex
+      ? 'OpenAlex & Private RAG Research Memory'
+      : hasRag
+      ? 'Private RAG Research Memory'
+      : 'OpenAlex';
+  const sourceLabelAr =
+    hasRag && hasOpenAlex
+      ? 'قاعدة بيانات OpenAlex وذاكرة البحث الخاصة (RAG Memory)'
+      : hasRag
+      ? 'ذاكرة البحث الخاصة (RAG Memory)'
+      : 'قاعدة بيانات OpenAlex';
+
   let answer = '';
   const claims = [];
 
   if (isArabic) {
     answer += `### نظرة عامة وتحليل أكاديمي\n`;
-    answer += `بناءً على استرجاع **${papers.length} أوراق بحثية محكمة** من قاعدة بيانات **OpenAlex**، إليك أبرز النتائج العلمية والأدلة الموثقة المتعلقة بـ **"${userMessage}"**:\n\n`;
+    answer += `بناءً على استرجاع **${papers.length} أوراق بحثية** من **${sourceLabelAr}**، إليك أبرز النتائج العلمية والأدلة الموثقة المتعلقة بـ **"${userMessage}"**:\n\n`;
 
     papers.forEach((p, idx) => {
       const authorsStr = (p.authors && p.authors.length > 0) ? p.authors.slice(0, 3).join(', ') : 'باحثون أكاديميون';
@@ -964,7 +1074,7 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
       claims.push({
         text: `أكدت دراسة "${p.title}" (${authorsStr}${yearStr}) على أهمية وتطبيقات النتائج المتعلقة بهذا المجال.`,
         type: 'empirical',
-        citationCheckStatus: 'Paper and abstract found; verified in OpenAlex corpus.',
+        citationCheckStatus: getCitationCheckStatus(p),
         evidence: [createEvidenceItem(p, idx)],
       });
     });
@@ -972,13 +1082,13 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
     answer += `### الخلاصة الأكاديمية والتوصيات\n`;
     answer += `توضح الأدبيات العلمية المسترجعة أهمية التحقق التجريبي والمنهجي في هذا السياق، وتوفر الأوراق المسترجعة أعلاه أساساً متيناً لأطروحتك أو بحثك العلمي.\n\n`;
     if (isPrepayDepleted) {
-      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **أوراق OpenAlex المحكمة** نظراً لأن حساب Google AI Studio يطلب شحن رصيد مسبق الدفع (HTTP 402 Prepayment Required).`;
+      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **${sourceLabelAr}** نظراً لأن حساب Google AI Studio يطلب شحن رصيد مسبق الدفع (HTTP 402 Prepayment Required).`;
     } else {
-      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **أوراق OpenAlex المحكمة**.`;
+      answer += `> 💡 **ملاحظة شفافية (HAI Principle: Transparency)**: تم تلخيص هذه النتائج وتوثيقها مباشرة من **${sourceLabelAr}**.`;
     }
   } else {
     answer += `### Academic Synthesis & Literature Overview\n`;
-    answer += `Based on **${papers.length} peer-reviewed research papers** retrieved from **OpenAlex**, here is a synthesis of verified evidence regarding **"${userMessage}"**:\n\n`;
+    answer += `Based on **${papers.length} research papers** retrieved from **${sourceLabelEn}**, here is a synthesis of verified evidence regarding **"${userMessage}"**:\n\n`;
 
     papers.forEach((p, idx) => {
       const authorsStr = (p.authors && p.authors.length > 0) ? p.authors.slice(0, 3).join(', ') : 'Academic Researchers';
@@ -993,7 +1103,7 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
       claims.push({
         text: `Empirical findings in "${p.title}" (${authorsStr}${yearStr}) substantiate the methodology and domain outcomes.`,
         type: 'empirical',
-        citationCheckStatus: 'Paper and abstract found; verified in OpenAlex corpus.',
+        citationCheckStatus: getCitationCheckStatus(p),
         evidence: [createEvidenceItem(p, idx)],
       });
     });
@@ -1001,27 +1111,52 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
     answer += `### Research Summary & Next Steps\n`;
     answer += `The retrieved literature provides empirical grounding for this inquiry. Use the linked citations above to inspect complete methodologies and datasets.\n\n`;
     if (isPrepayDepleted) {
-      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from peer-reviewed OpenAlex literature as Google AI Studio requires prepayment credits (HTTP 402 Prepayment Required).`;
+      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from **${sourceLabelEn}** as Google AI Studio requires prepayment credits (HTTP 402 Prepayment Required).`;
     } else {
-      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from peer-reviewed OpenAlex literature with primary citation grounding.`;
+      answer += `> 💡 **HAI Principle (Transparency)**: Synthesized directly from **${sourceLabelEn}** with primary citation grounding.`;
     }
   }
 
   const updatedSummary = isArabic
-    ? `ملخص المحادثة: استعراض ومطابقة ${papers.length} أوراق بحثية محكمة حول "${userMessage.slice(0, 70)}" مع توثيق الأدلة.`
-    : `Conversation Summary: Reviewed and matched ${papers.length} peer-reviewed papers on "${userMessage.slice(0, 70)}" with citation evidence.`;
+    ? `ملخص المحادثة: استعراض ومطابقة ${papers.length} أوراق بحثية حول "${userMessage.slice(0, 70)}" مع توثيق الأدلة.`
+    : `Conversation Summary: Reviewed and matched ${papers.length} research papers on "${userMessage.slice(0, 70)}" with citation evidence.`;
 
   return { answer, claims, updatedSummary };
 }
 
 // Streaming generator for Gemini
 async function callGeminiStream(
-  { userMessage, language, papers, chatSummary, recentHistory, requestedModel, customApiKey, signal, attachments = [] },
+  {
+    userMessage,
+    language,
+    papers,
+    chatSummary,
+    recentHistory,
+    requestedModel,
+    customApiKey,
+    signal,
+    attachments = [],
+    userPreferences = null,
+    ragResults = [],
+    graphSummary = null,
+    isPlanning = false,
+  },
   onChunk,
   onThought
 ) {
   const { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded } =
-    buildPrompt({ userMessage, language, papers, chatSummary, recentHistory, attachments });
+    buildPrompt({
+      userMessage,
+      language,
+      papers,
+      chatSummary,
+      recentHistory,
+      attachments,
+      userPreferences,
+      ragResults,
+      graphSummary,
+      isPlanning,
+    });
 
   let lastError = null;
   const effectiveKey = customApiKey || GEMINI_API_KEY;
@@ -1259,7 +1394,21 @@ async function callGeminiStream(
 
 // Streaming generator for OpenRouter
 async function callOpenRouterStream(
-  { userMessage, language, papers, chatSummary, recentHistory, requestedModel, customApiKey, signal, attachments = [] },
+  {
+    userMessage,
+    language,
+    papers,
+    chatSummary,
+    recentHistory,
+    requestedModel,
+    customApiKey,
+    signal,
+    attachments = [],
+    userPreferences = null,
+    ragResults = [],
+    graphSummary = null,
+    isPlanning = false,
+  },
   onChunk,
   onThought
 ) {
@@ -1273,7 +1422,18 @@ async function callOpenRouterStream(
     : 'openrouter/free';
 
   const { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded } =
-    buildPrompt({ userMessage, language, papers, chatSummary, recentHistory, attachments });
+    buildPrompt({
+      userMessage,
+      language,
+      papers,
+      chatSummary,
+      recentHistory,
+      attachments,
+      userPreferences,
+      ragResults,
+      graphSummary,
+      isPlanning,
+    });
 
   console.log(`Starting OpenRouter stream with model: ${modelToUse}...`);
 
@@ -1510,7 +1670,152 @@ async function callOpenRouterStream(
   };
 }
 
-export async function handleRequest(req, res) {
+function readRequestBody(req) {
+  if (req.body !== undefined && req.body !== null) {
+    return Promise.resolve(typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
+  }
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => resolve(body));
+    req.on('error', reject);
+  });
+}
+
+function buildRagPaperSummary(paper) {
+  if (!paper) return '';
+  if (paper.abstract) {
+    const clean = paper.abstract.trim();
+    return clean.length > 260 ? `${clean.slice(0, 257).trimEnd()}...` : clean;
+  }
+  if (paper.userNote) {
+    return paper.userNote;
+  }
+  return paper.title || '';
+}
+
+function extractRawMetaKeyList(raw) {
+  if (!raw || typeof raw !== 'object') return [];
+  const keys = [];
+  if (raw.id != null && String(raw.id).trim()) keys.push(`id:${String(raw.id).trim().toLowerCase()}`);
+  if (typeof raw.doi === 'string' && raw.doi.trim()) keys.push(`doi:${raw.doi.trim().toLowerCase()}`);
+  if (typeof raw.title === 'string' && raw.title.trim()) keys.push(`title:${raw.title.trim().toLowerCase()}`);
+  return keys;
+}
+
+function mapRagResultsToPapers(ragResults, rawRagPapers) {
+  const metaByKey = new Map();
+  if (Array.isArray(rawRagPapers)) {
+    for (const raw of rawRagPapers) {
+      if (!raw || typeof raw !== 'object') continue;
+      const meta = {
+        paperLink:
+          (typeof raw.paperLink === 'string' && raw.paperLink.trim()) ||
+          (typeof raw.url === 'string' && raw.url.trim()) ||
+          (typeof raw.doi === 'string' && raw.doi.trim()) ||
+          '',
+        oaUrl: typeof raw.oaUrl === 'string' ? raw.oaUrl.trim() : '',
+        journal: typeof raw.journal === 'string' ? raw.journal.trim() : '',
+      };
+      for (const key of extractRawMetaKeyList(raw)) {
+        if (!metaByKey.has(key)) metaByKey.set(key, meta);
+      }
+    }
+  }
+
+  return (ragResults || []).map((r) => {
+    const p = r.paper;
+    let extra = null;
+    for (const key of extractRawMetaKeyList(p)) {
+      if (metaByKey.has(key)) {
+        extra = metaByKey.get(key);
+        break;
+      }
+    }
+    const fallbackLink = p.url || p.doi || p.id || '';
+    return {
+      id: p.id,
+      title: p.title || 'Saved Research Paper',
+      doi: p.doi || '',
+      paperLink: extra?.paperLink || fallbackLink,
+      publicationYear: p.year || null,
+      authors: p.authors || [],
+      abstract: p.abstract || '',
+      journal: extra?.journal || '',
+      oaUrl: extra?.oaUrl || '',
+      citedBy: typeof p.citedBy === 'number' ? p.citedBy : 0,
+      topic: p.topic || '',
+      tags: p.tags || [],
+      userNote: p.userNote || '',
+      sourceOrigin: 'rag_memory',
+      ragScore: r.score,
+      matchedKeywords: r.matchedKeywords || [],
+    };
+  });
+}
+
+function normalizeDedupKeys(paper) {
+  const keys = [];
+  const rawId = (paper.id || '').trim().toLowerCase().replace(/^https?:\/\/openalex\.org\//, '');
+  if (rawId) keys.push(`id:${rawId}`);
+  const rawDoi = (paper.doi || '').trim().toLowerCase().replace(/^https?:\/\/doi\.org\//, '');
+  if (rawDoi) keys.push(`doi:${rawDoi}`);
+  const rawTitle = (paper.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (rawTitle) keys.push(`title:${rawTitle}`);
+  return keys;
+}
+
+function combineRagAndOpenAlexPapers(ragMappedPapers, openAlexPapers) {
+  const combined = [];
+  const seenIndexByKey = new Map();
+
+  for (const ragPaper of ragMappedPapers || []) {
+    const entry = { ...ragPaper, sourceOrigin: 'rag_memory' };
+    const idx = combined.length;
+    combined.push(entry);
+    for (const k of normalizeDedupKeys(entry)) {
+      seenIndexByKey.set(k, idx);
+    }
+  }
+
+  for (const oaPaper of openAlexPapers || []) {
+    const keys = normalizeDedupKeys(oaPaper);
+    let existingIdx = -1;
+    for (const k of keys) {
+      if (seenIndexByKey.has(k)) {
+        existingIdx = seenIndexByKey.get(k);
+        break;
+      }
+    }
+    if (existingIdx !== -1) {
+      const existing = combined[existingIdx];
+      combined[existingIdx] = {
+        ...oaPaper,
+        ...existing,
+        publicationYear: existing.publicationYear || oaPaper.publicationYear || null,
+        authors: existing.authors?.length ? existing.authors : oaPaper.authors || [],
+        abstract: existing.abstract || oaPaper.abstract || '',
+        oaUrl: existing.oaUrl || oaPaper.oaUrl || '',
+        journal: existing.journal || oaPaper.journal || '',
+        paperLink: existing.paperLink || oaPaper.paperLink || '',
+        sourceOrigin: 'rag_memory',
+      };
+      continue;
+    }
+    const entry = { ...oaPaper, sourceOrigin: oaPaper.sourceOrigin || 'openalex' };
+    const idx = combined.length;
+    combined.push(entry);
+    for (const k of keys) {
+      seenIndexByKey.set(k, idx);
+    }
+  }
+
+  return combined;
+}
+
+async function handleRequest(req, res) {
   // Enable CORS
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -1545,12 +1850,73 @@ export async function handleRequest(req, res) {
           models: '/api/chat/models',
           ask: '/api/chat/ask',
           askStream: '/api/chat/ask-stream',
+          ragIndex: '/api/rag/index',
         },
         providers: {
           gemini: !!GEMINI_API_KEY,
           openRouter: !!OPENROUTER_API_KEY,
           openAlex: !!OPENALEX_API_KEY,
         },
+      })
+    );
+    return;
+  }
+
+  // RAG Paper Indexing endpoint (keyword extraction, summary, optional Gemini embedding)
+  if (
+    req.method === 'POST' &&
+    (pathname === '/api/rag/index' || pathname === '/rag/index')
+  ) {
+    const rawBody = await readRequestBody(req);
+    let parsedBody = {};
+    try {
+      parsedBody = JSON.parse(rawBody || '{}');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
+    }
+
+    const { paper, apiKey } = parsedBody || {};
+    const isValidObj = paper && typeof paper === 'object' && !Array.isArray(paper);
+    const hasTitle = typeof paper?.title === 'string' && paper.title.trim().length > 0;
+    const hasAbstract = typeof paper?.abstract === 'string' && paper.abstract.trim().length > 0;
+    if (!isValidObj || (!hasTitle && !hasAbstract)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'paper with title or abstract is required' }));
+      return;
+    }
+
+    const sanitized = sanitizeRagPapers([paper], 1)[0];
+    if (!sanitized) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'paper with title or abstract is required' }));
+      return;
+    }
+
+    const keywords = extractPaperKeywords(sanitized, 8);
+    const summary = buildRagPaperSummary(sanitized);
+    const textToEmbed = [
+      sanitized.title,
+      sanitized.topic,
+      sanitized.tags.join(', '),
+      sanitized.abstract,
+      sanitized.userNote,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const effectiveKey =
+      typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : GEMINI_API_KEY;
+    const embedding = await computeTextEmbedding(textToEmbed, effectiveKey);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: sanitized.id,
+        keywords,
+        summary,
+        embedding,
+        embeddingModel: embedding ? 'gemini-embedding-001' : null,
       })
     );
     return;
@@ -1597,6 +1963,7 @@ export async function handleRequest(req, res) {
       let papers = [];
       let userMessage = '';
       let language = 'auto';
+      const reqAbortController = new AbortController();
       try {
         let parsedBody = {};
         try {
@@ -1606,7 +1973,17 @@ export async function handleRequest(req, res) {
         }
         userMessage = parsedBody.userMessage || '';
         language = parsedBody.language || 'auto';
-        const { chatSummary, recentHistory, model: requestedModel, apiKey: customApiKey, attachments = [] } = parsedBody;
+        const {
+          chatSummary,
+          recentHistory,
+          model: requestedModel,
+          apiKey: customApiKey,
+          attachments = [],
+          guestSessionId,
+          userPreferences,
+          ragPapers,
+          mode,
+        } = parsedBody;
         if (!userMessage && (!attachments || attachments.length === 0)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'userMessage or attachments is required' }));
@@ -1615,7 +1992,6 @@ export async function handleRequest(req, res) {
 
         console.log(`User query [Streaming]: "${userMessage}" (${attachments.length} attachments, Requested Model: ${requestedModel || 'default'})`);
 
-        const reqAbortController = new AbortController();
         res.on('close', () => {
           if (!res.writableEnded) {
             console.log(`[CLIENT CANCELLED]: Request aborted by user for query: "${userMessage}". Aborting AI stream and OpenAlex immediately!`);
@@ -1680,30 +2056,94 @@ export async function handleRequest(req, res) {
           /^(hi|hello|hey|ازيك|إزيك|مرحبا|اهلا|أهلا|صباح الخير|مساء الخير|مين انت|شكرا|سلام)(?:\b|\s|$|[.,!؟])/i.test(
             userMessage.trim()
           );
+        const planningRequested = isPlanningIntent(userMessage, mode);
+        const rawRagList = Array.isArray(ragPapers) ? ragPapers : [];
+        const sanitizedRag = sanitizeRagPapers(rawRagList, 200);
+        const effectiveGeminiKey =
+          typeof customApiKey === 'string' && customApiKey.trim()
+            ? customApiKey.trim()
+            : GEMINI_API_KEY;
 
+        let ragResults = [];
+        let ragGraphSummary = null;
+        if (
+          (!isConversational || planningRequested) &&
+          userPreferences?.enableRagMemory !== false &&
+          sanitizedRag.length > 0
+        ) {
+          const hasPaperEmbeddings = sanitizedRag.some(
+            (p) => Array.isArray(p.embedding) && p.embedding.length > 0
+          );
+          const queryEmbedding = hasPaperEmbeddings
+            ? await computeTextEmbedding(userMessage, effectiveGeminiKey)
+            : null;
+          const ragOut = retrieveFromRagMemory(userMessage, {
+            guestSessionId: guestSessionId || 'default',
+            papers: sanitizedRag,
+            preferences: userPreferences,
+            queryEmbedding,
+            topK: planningRequested ? 8 : 5,
+            mode,
+          });
+          ragResults = ragOut.results;
+          ragGraphSummary = ragOut.graphSummary;
+          console.log(
+            `RAG Memory retrieved ${ragResults.length} saved papers (planning=${planningRequested}).`
+          );
+        }
+
+        let openAlexPapers = [];
         if (!isConversational) {
-          papers = await searchOpenAlex(userMessage, reqAbortController.signal);
+          openAlexPapers = await searchOpenAlex(
+            userMessage,
+            reqAbortController.signal,
+            userPreferences
+          );
           if (reqAbortController.signal.aborted) {
             console.log('Query aborted during OpenAlex search.');
             return;
           }
-          console.log(`Found ${papers.length} papers on OpenAlex.`);
+          console.log(`Found ${openAlexPapers.length} papers on OpenAlex.`);
         }
 
         if (reqAbortController.signal.aborted) return;
 
         // First message of a chat, nothing retrieved: say so instead of answering from memory
         const hasContext = Boolean(chatSummary) || (Array.isArray(recentHistory) && recentHistory.length > 0);
-        if (!isConversational && papers.length === 0 && attachments.length === 0 && !hasContext) {
+        if (
+          !isConversational &&
+          openAlexPapers.length === 0 &&
+          ragResults.length === 0 &&
+          attachments.length === 0 &&
+          !hasContext
+        ) {
           console.log(`[GUARD] no_papers reply for query: "${userMessage}"`);
           sendFixedReply(guardMessage('no_papers', userMessage, language));
           return;
         }
 
+        const ragMappedPapers = mapRagResultsToPapers(ragResults, rawRagList);
+        papers = combineRagAndOpenAlexPapers(ragMappedPapers, openAlexPapers);
+
         // Send paper count event if papers retrieved
         if (papers.length > 0) {
           res.write(`data: ${JSON.stringify({ type: 'papers', count: papers.length })}\n\n`);
         }
+
+        const streamPayload = {
+          userMessage,
+          language,
+          papers,
+          chatSummary,
+          recentHistory,
+          customApiKey,
+          signal: reqAbortController.signal,
+          attachments,
+          userPreferences,
+          ragResults,
+          graphSummary: ragGraphSummary,
+          isPlanning: planningRequested,
+        };
 
         // Determine provider (OpenRouter or Google Gemini)
         const isOpenRouterTarget =
@@ -1716,19 +2156,9 @@ export async function handleRequest(req, res) {
           try {
             console.log(`Routing stream request to OpenRouter (Model: ${requestedModel || 'openrouter/free'})...`);
             generated = await callOpenRouterStream(
-              {
-                userMessage,
-                language,
-                papers,
-                chatSummary,
-                recentHistory,
-                requestedModel: requestedModel || 'openrouter/free',
-                customApiKey,
-                signal: reqAbortController.signal,
-                attachments,
-              },
+              { ...streamPayload, requestedModel: requestedModel || 'openrouter/free' },
               emitChunk,
-                emitThought
+              emitThought
             );
           } catch (openRouterErr) {
             if (openRouterErr.name === 'AbortError' || reqAbortController.signal.aborted) throw openRouterErr;
@@ -1736,17 +2166,7 @@ export async function handleRequest(req, res) {
             if (GEMINI_API_KEY) {
               console.log('Attempting fallback stream with Gemini candidate models...');
               generated = await callGeminiStream(
-                {
-                  userMessage,
-                  language,
-                  papers,
-                  chatSummary,
-                  recentHistory,
-                  requestedModel: PRIMARY_MODEL,
-                  customApiKey,
-                  signal: reqAbortController.signal,
-                  attachments,
-                },
+                { ...streamPayload, requestedModel: PRIMARY_MODEL },
                 emitChunk,
                 emitThought
               );
@@ -1759,19 +2179,9 @@ export async function handleRequest(req, res) {
           try {
             console.log(`Routing stream request to Google Gemini (Model: ${requestedModel || PRIMARY_MODEL})...`);
             generated = await callGeminiStream(
-              {
-                userMessage,
-                language,
-                papers,
-                chatSummary,
-                recentHistory,
-                requestedModel,
-                customApiKey,
-                signal: reqAbortController.signal,
-                attachments,
-              },
+              { ...streamPayload, requestedModel },
               emitChunk,
-                emitThought
+              emitThought
             );
           } catch (geminiErr) {
             if (geminiErr.name === 'AbortError' || reqAbortController.signal.aborted) throw geminiErr;
@@ -1786,17 +2196,7 @@ export async function handleRequest(req, res) {
                 );
               }
               generated = await callOpenRouterStream(
-                {
-                  userMessage,
-                  language,
-                  papers,
-                  chatSummary,
-                  recentHistory,
-                  requestedModel: 'openrouter/free',
-                  customApiKey,
-                  signal: reqAbortController.signal,
-                  attachments,
-                },
+                { ...streamPayload, requestedModel: 'openrouter/free' },
                 emitChunk,
                 emitThought
               );
@@ -1937,14 +2337,8 @@ export async function handleRequest(req, res) {
       }
     };
 
-    if (req.body) {
-      const raw = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-      await processBody(raw);
-    } else {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', () => processBody(body));
-    }
+    const rawBody = await readRequestBody(req);
+    await processBody(rawBody);
     return;
   }
 
@@ -1955,7 +2349,9 @@ export async function handleRequest(req, res) {
 const server = http.createServer(handleRequest);
 
 const isVercel = Boolean(process.env.VERCEL);
-if (!isVercel) {
+const isMainModule =
+  Boolean(process.argv[1]) && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (!isVercel && process.env.NODE_ENV !== 'test' && isMainModule) {
   server.listen(PORT, async () => {
     console.log(`ResearchHub API backend listening on http://localhost:${PORT}`);
     console.log(`Google Gemini Key: ${GEMINI_API_KEY ? 'Yes (' + GEMINI_API_KEY.slice(0, 6) + '...)' : 'No'}`);
@@ -1967,3 +2363,4 @@ if (!isVercel) {
 }
 
 export default handleRequest;
+export { handleRequest, buildFinalClaims, buildPrompt, searchOpenAlex };

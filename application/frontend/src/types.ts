@@ -14,6 +14,38 @@ export interface EvidenceResponse {
   citedBy?: number;
   oaUrl?: string;
   topic?: string;
+  sourceOrigin?: 'openalex' | 'rag_memory';
+}
+
+export type RagMode = 'search' | 'planning';
+
+export interface UserPreferences {
+  favoriteTopics: string[];
+  preferredKeywords: string[];
+  excludedKeywords: string[];
+  minPublicationYear?: number;
+  researchGoal?: string;
+  autoSaveToRag: boolean;
+  enableRagMemory: boolean;
+}
+
+export interface RagPaper {
+  id: string;
+  title: string;
+  authors: string[];
+  publicationYear?: number | null;
+  abstract: string;
+  doi?: string;
+  paperLink: string;
+  journal?: string;
+  oaUrl?: string;
+  citedBy?: number;
+  topic?: string;
+  tags: string[];
+  userNote?: string;
+  sourceQuery?: string;
+  savedAt: number;
+  embedding?: number[];
 }
 
 export interface ClaimResponse {

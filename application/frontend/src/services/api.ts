@@ -1,4 +1,63 @@
-import type { ChatResponse, ClaimResponse, TokenUsage, ModelsResponse } from '../types';
+import type {
+  ChatResponse,
+  ClaimResponse,
+  EvidenceResponse,
+  ModelsResponse,
+  RagMode,
+  RagPaper,
+  TokenUsage,
+  UserPreferences,
+} from '../types';
+
+export interface AskQuestionOptions {
+  guestSessionId?: string;
+  userPreferences?: UserPreferences;
+  ragPapers?: RagPaper[];
+  mode?: RagMode;
+}
+
+export interface RagIndexResult {
+  id?: string;
+  indexed?: boolean;
+  embedding?: number[];
+  keywords?: string[];
+  summary?: string;
+  embeddingModel?: string | null;
+}
+
+const MAX_REQUEST_RAG_PAPERS = 200;
+const MAX_RAG_ABSTRACT_CHARS = 1000;
+const MAX_EMBEDDING_PAPERS = 60;
+
+function compactRagPapers(ragPapers?: RagPaper[]) {
+  if (!ragPapers || ragPapers.length === 0) return undefined;
+  let embeddingCount = 0;
+  return ragPapers.slice(0, MAX_REQUEST_RAG_PAPERS).map((paper) => {
+    const hasEmbedding =
+      Array.isArray(paper.embedding) && paper.embedding.length > 0 && embeddingCount < MAX_EMBEDDING_PAPERS;
+    if (hasEmbedding) {
+      embeddingCount += 1;
+    }
+    return {
+      id: paper.id,
+      title: paper.title,
+      authors: paper.authors,
+      publicationYear: paper.publicationYear,
+      abstract: (paper.abstract || '').slice(0, MAX_RAG_ABSTRACT_CHARS),
+      doi: paper.doi,
+      paperLink: paper.paperLink,
+      journal: paper.journal,
+      oaUrl: paper.oaUrl,
+      citedBy: paper.citedBy,
+      topic: paper.topic,
+      tags: paper.tags,
+      userNote: paper.userNote,
+      sourceQuery: paper.sourceQuery,
+      savedAt: paper.savedAt,
+      ...(hasEmbedding ? { embedding: paper.embedding } : {}),
+    };
+  });
+}
 
 export class RateLimitError extends Error {
   public retryAfterSeconds: number;
@@ -44,7 +103,8 @@ export async function askQuestionStream(
   customApiKey?: string,
   abortSignal?: AbortSignal,
   openRouterApiKey?: string,
-  attachments?: Array<{ name: string; type: string; data: string }>
+  attachments?: Array<{ name: string; type: string; data: string }>,
+  options?: AskQuestionOptions
 ): Promise<ChatResponse> {
   const startTime = Date.now();
 
@@ -62,7 +122,14 @@ export async function askQuestionStream(
     }
 
     const duration = 1.8;
-    const mock = generateMockResponse(userMessage, language, duration, chatSummary, recentHistory);
+    const mock = generateMockResponse(
+      userMessage,
+      language,
+      duration,
+      chatSummary,
+      recentHistory,
+      options
+    );
 
     if (callbacks?.onPapersFound) {
       callbacks.onPapersFound(mock.claims.reduce((acc, c) => acc + (c.evidence?.length || 0), 0));
@@ -124,6 +191,10 @@ export async function askQuestionStream(
         apiKey: customApiKey || openRouterApiKey,
         openRouterApiKey,
         attachments,
+        guestSessionId: options?.guestSessionId,
+        userPreferences: options?.userPreferences,
+        ragPapers: compactRagPapers(options?.ragPapers),
+        mode: options?.mode,
       }),
       signal: controller.signal,
     });
@@ -260,7 +331,14 @@ export async function askQuestionStream(
     if (useMockMode) {
       console.warn('Backend unavailable and mock mode enabled, providing demo response:', err);
       const duration = (Date.now() - startTime) / 1000;
-      const mock = generateMockResponse(userMessage, language, duration, chatSummary, recentHistory);
+      const mock = generateMockResponse(
+        userMessage,
+        language,
+        duration,
+        chatSummary,
+        recentHistory,
+        options
+      );
 
       if (callbacks?.onPapersFound) {
         callbacks.onPapersFound(mock.claims.reduce((acc, c) => acc + (c.evidence?.length || 0), 0));
@@ -301,7 +379,8 @@ export async function askQuestion(
   useMockMode: boolean = false,
   chatSummary?: string,
   recentHistory?: Array<{ role: 'user' | 'assistant'; content: string }>,
-  attachments?: Array<{ name: string; type: string; data: string }>
+  attachments?: Array<{ name: string; type: string; data: string }>,
+  options?: AskQuestionOptions
 ): Promise<ChatResponse> {
   return askQuestionStream(
     userMessage,
@@ -315,8 +394,62 @@ export async function askQuestion(
     undefined,
     undefined,
     undefined,
-    attachments
+    attachments,
+    options
   );
+}
+
+export async function indexRagPaper(
+  paper: Partial<RagPaper>,
+  baseUrl: string,
+  customApiKey?: string
+): Promise<RagIndexResult | null> {
+  if (!baseUrl) return null;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await fetch(`${cleanBase}/api/rag/index`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        paper: {
+          ...paper,
+          abstract: (paper.abstract || '').slice(0, MAX_RAG_ABSTRACT_CHARS),
+        },
+        apiKey: customApiKey,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data) return null;
+    const keywords = Array.isArray(data.keywords)
+      ? data.keywords
+          .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          .map((k) => k.trim())
+      : undefined;
+    return {
+      id: typeof data.id === 'string' ? data.id : paper.id,
+      indexed: typeof data.indexed === 'boolean' ? data.indexed : true,
+      embedding: Array.isArray(data.embedding)
+        ? data.embedding.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+        : undefined,
+      keywords,
+      summary: typeof data.summary === 'string' ? data.summary : undefined,
+      embeddingModel:
+        typeof data.embeddingModel === 'string' || data.embeddingModel === null
+          ? data.embeddingModel
+          : undefined,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 export async function checkBackendHealth(baseUrl: string): Promise<boolean> {
@@ -357,15 +490,87 @@ export async function getAvailableModels(
   }
 }
 
+function selectMatchingRagPapers(
+  query: string,
+  ragPapers?: RagPaper[],
+  userPreferences?: UserPreferences
+): RagPaper[] {
+  if (!ragPapers || ragPapers.length === 0) return [];
+  if (userPreferences && userPreferences.enableRagMemory === false) return [];
+
+  const minYear = userPreferences?.minPublicationYear;
+  const excluded = (userPreferences?.excludedKeywords || [])
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  const boostTerms = [
+    ...query.toLowerCase().split(/\s+/),
+    ...(userPreferences?.preferredKeywords || []).map((k) => k.toLowerCase()),
+    ...(userPreferences?.favoriteTopics || []).map((t) => t.toLowerCase()),
+    ...(userPreferences?.researchGoal || '').toLowerCase().split(/\s+/),
+  ].filter((term) => term.length > 2);
+
+  const filtered = ragPapers.filter((paper) => {
+    if (
+      typeof minYear === 'number' &&
+      typeof paper.publicationYear === 'number' &&
+      paper.publicationYear < minYear
+    ) {
+      return false;
+    }
+    const haystack = `${paper.title} ${paper.abstract} ${paper.tags.join(' ')} ${paper.topic || ''}`.toLowerCase();
+    return !excluded.some((kw) => haystack.includes(kw));
+  });
+
+  const scored = filtered.map((paper) => {
+    const haystack = `${paper.title} ${paper.abstract} ${paper.tags.join(' ')} ${paper.userNote || ''} ${paper.topic || ''}`.toLowerCase();
+    let score = 0;
+    for (const term of boostTerms) {
+      if (haystack.includes(term)) score += 1;
+    }
+    return { paper, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || (b.paper.savedAt || 0) - (a.paper.savedAt || 0));
+  const positiveMatches = scored.filter((item) => item.score > 0).map((item) => item.paper);
+  return (positiveMatches.length > 0 ? positiveMatches : filtered).slice(0, 3);
+}
+
+function ragPaperToMockEvidence(paper: RagPaper, isArabic: boolean): EvidenceResponse {
+  return {
+    paperId: paper.id,
+    paperTitle: paper.title,
+    authors: paper.authors.join(', ') || undefined,
+    publicationYear: paper.publicationYear ?? undefined,
+    paperLink: paper.paperLink || (paper.doi ? `https://doi.org/${paper.doi}` : ''),
+    sourcePassage:
+      paper.abstract ||
+      (isArabic ? 'ورقة محفوظة في ذاكرة الباحث (RAG Memory).' : 'Saved paper retrieved from local RAG Memory.'),
+    retrievalScore: 0.95,
+    journal: paper.journal,
+    citedBy: paper.citedBy,
+    oaUrl: paper.oaUrl,
+    topic: paper.topic,
+    sourceOrigin: 'rag_memory',
+    evidenceStatus: isArabic
+      ? 'تم الاسترجاع من ذاكرة الأوراق المحفوظة (RAG Memory).'
+      : 'Retrieved from saved local RAG Memory.',
+  };
+}
+
 function generateMockResponse(
   query: string,
   language: string,
   duration: number,
   chatSummary?: string,
-  recentHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
+  recentHistory?: Array<{ role: 'user' | 'assistant'; content: string }>,
+  options?: AskQuestionOptions
 ): ChatResponse {
   const isArabic = language === 'ar' || (language === 'auto' && /[\u0600-\u06FF]/.test(query));
   const lowerQuery = query.toLowerCase().trim();
+  const mode = options?.mode ?? 'search';
+  const prefs = options?.userPreferences;
+  const matchedRagPapers = selectMatchingRagPapers(query, options?.ragPapers, prefs);
+  const ragEvidence = matchedRagPapers.map((p) => ragPaperToMockEvidence(p, isArabic));
 
   // Case 1: Academic Query about Plant Diseases
   const isPlantDiseaseQuery =
@@ -387,77 +592,16 @@ function generateMockResponse(
     lowerQuery.includes('طريقة عمل') ||
     lowerQuery.includes('وصفة');
 
+  const prefTopicsText = prefs?.favoriteTopics?.length ? prefs.favoriteTopics.join(', ') : '';
+  const prefKeywordsText = prefs?.preferredKeywords?.length ? prefs.preferredKeywords.join(', ') : '';
+  const prefYearText = prefs?.minPublicationYear ? `${prefs.minPublicationYear}+` : '';
+
   let answer = '';
   let claims: ClaimResponse[] = [];
   let thought = '';
   let updatedSummary = '';
 
-  if (isPlantDiseaseQuery) {
-    if (
-      isArabic &&
-      (lowerQuery.includes('نبات') || lowerQuery.includes('أمراض النبات')) &&
-      !lowerQuery.includes('plant')
-    ) {
-      answer =
-        'يكتشف التعلم العميق أمراض النباتات باستخدام ثلاثة أنواع رئيسية من الشبكات: التصنيف، والكشف، والتجزئة. ويعتمد عادةً على الشبكات العصبية الالتفافية (CNNs) والنماذج المدربة مسبقاً مثل MobileNet و MobileNetV2 و EfficientNetV2S، وأحياناً يجمع بين استخراج الميزات العميقة والمصنفات التقليدية مثل SVM و KNN لتعزيز الدقة.';
-      claims = [
-        {
-          text: 'يكتشف التعلم العميق أمراض النباتات باستخدام شبكات التصنيف والكشف والتجزئة.',
-          type: 'Source-supported',
-          citationCheckStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
-          evidence: [
-            {
-              paperId: 'https://doi.org/10.1186/s13007-021-00722-9',
-              paperTitle: 'Plant diseases and pests detection based on deep learning: a review',
-              authors: 'Liu & Wang',
-              publicationYear: 2021,
-              paperLink: 'https://doi.org/10.1186/s13007-021-00722-9',
-              sourcePassage:
-                'Deep learning detects plant diseases using classification, detection, and segmentation networks. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S.',
-              retrievalScore: 0.98,
-              evidenceStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
-            },
-          ],
-        },
-      ];
-      thought = `* **تقييم السياق والذاكرة**: تم استيعاب استفسار الباحث حول تشخيص أمراض النباتات وتقنيات الرؤية الحاسوبية.
-* **البحث الأكاديمي المباشر**: تم استرجاع الورقة المرجعية الرائدة من OpenAlex/BioMed Central: Liu & Wang (2021).
-* **استخلاص وتوثيق الأدلة**: مطابقة شبكات التصنيف والكشف والتجزئة (CNNs, MobileNet, EfficientNet).
-* **التحقق من الاستشهادات**: تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.`;
-      updatedSummary =
-        'ملخص المحادثة حتى الآن: مناقشة منهجيات التعلم العميق للكشف عن أمراض النباتات استناداً إلى دراسة Liu & Wang (2021).';
-    } else {
-      // Exact Demo Script Text for Case 1
-      answer =
-        'Deep learning detects plant diseases using three main network types: classification, detection, and segmentation. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S, and sometimes combines deep feature extraction with traditional classifiers like SVM and KNN to boost accuracy.';
-      claims = [
-        {
-          text: 'Deep learning detects plant diseases using classification, detection, and segmentation networks.',
-          type: 'Source-supported',
-          citationCheckStatus: 'Paper and abstract found; not yet verified against the full text.',
-          evidence: [
-            {
-              paperId: 'https://doi.org/10.1186/s13007-021-00722-9',
-              paperTitle: 'Plant diseases and pests detection based on deep learning: a review',
-              authors: 'Liu & Wang',
-              publicationYear: 2021,
-              paperLink: 'https://doi.org/10.1186/s13007-021-00722-9',
-              sourcePassage:
-                'Deep learning detects plant diseases using classification, detection, and segmentation networks. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S.',
-              retrievalScore: 0.98,
-              evidenceStatus: 'Paper and abstract found; not yet verified against the full text.',
-            },
-          ],
-        },
-      ];
-      thought = `* **Context & Memory Evaluation**: Synthesized query against academic database and rolling summary.
-* **Scholarly Retrieval**: Retrieved top-ranking peer-reviewed review paper from OpenAlex/BioMed Central (DOI: 10.1186/s13007-021-00722-9).
-* **Evidence Extraction**: Extracted and verified source passage on classification, detection, and segmentation architectures (CNNs, MobileNet, EfficientNet).
-* **Citation Verification**: Verified abstract ground truth match. Status: Paper and abstract found; not yet verified against the full text.`;
-      updatedSummary =
-        'Conversation Summary So Far: Discussed deep learning architectures for plant disease detection (classification, detection, segmentation networks) based on Liu & Wang (2021).';
-    }
-  } else if (isOutOfScopeQuery) {
+  if (isOutOfScopeQuery) {
     // Exact Demo Script Text for Case 2
     if (
       isArabic &&
@@ -478,21 +622,245 @@ function generateMockResponse(
       updatedSummary = `Conversation Summary So Far: User submitted an out-of-scope query regarding "${query}". Advised user that ResearchHub AI only processes scholarly research questions.`;
     }
     claims = [];
-  } else {
-    // Case 3: Default/Fallback General Academic Query
+  } else if (mode === 'planning') {
+    const baseOpenAlexEvidence: EvidenceResponse = {
+      paperId: 'https://doi.org/10.48550/arXiv.1706.03762',
+      paperTitle: 'Attention Is All You Need',
+      authors: 'Vaswani et al.',
+      publicationYear: 2017,
+      paperLink: 'https://doi.org/10.48550/arXiv.1706.03762',
+      sourcePassage:
+        'Structured literature synthesis and benchmark comparison remain essential for designing reproducible empirical methodologies.',
+      retrievalScore: 0.91,
+      sourceOrigin: 'openalex',
+      evidenceStatus: isArabic
+        ? 'تم العثور على الورقة والمستخلص؛ موثق من OpenAlex.'
+        : 'Paper and abstract found; verified in OpenAlex corpus.',
+    };
+
     if (isArabic) {
+      const goalLine = prefs?.researchGoal?.trim()
+        ? `- **الهدف البحثي المحدد**: ${prefs.researchGoal.trim()}\n`
+        : '';
+      const prefLine =
+        prefTopicsText || prefKeywordsText || prefYearText
+          ? `- **تفضيلات الباحث النشطة**: ${[
+              prefTopicsText ? `الموضوعات: ${prefTopicsText}` : '',
+              prefKeywordsText ? `الكلمات المفتاحية: ${prefKeywordsText}` : '',
+              prefYearText ? `الحد الأدنى للسنة: ${prefYearText}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ')}\n`
+          : '';
+      const ragLine =
+        matchedRagPapers.length > 0
+          ? `- **المستندات المرجعية من ذاكرة RAG (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `«${p.title}»`).join('، ')}\n`
+          : '- **ذاكرة RAG**: لم يتم العثور على أوراق محفوظة مطابقة؛ تم الاعتماد على مرجعيات OpenAlex.\n';
+
+      answer = `### خطة البحث العلمي المقترحة حول: **"${query}"**
+
+${goalLine}${prefLine}${ragLine}
+#### 1. صياغة المشكلة والفجوة البحثية
+- حصر الدراسات المرجعية الحديثة وتحديد الفجوات المنهجية في دقة التعميم، وقابلية التفسير، وتكلفة التنفيذ.
+- مقارنة الأوراق المحفوظة في مكتبة الباحث مع أحدث المنشورات المحكّمة في OpenAlex.
+
+#### 2. المنهجية المرحلية للتنفيذ
+1. **المرحلة الأولى (مراجعة الأدبيات المنهجية)**: تصفية الأوراق وفق الكلمات المفتاحية المفضلة واستبعاد المسارات غير ذات الصلة.
+2. **المرحلة الثانية (تصميم التجربة والنماذج المرجعية)**: بناء خط أساس قابل للمقارنة (Baseline) وتثبيت معايير التقييم الكمّي.
+3. **المرحلة الثالثة (التحقق والتوثيق)**: ربط كل فرضية بأدلة نصية موثقة ومراجعة الاستشهادات قبل الكتابة النهائية.
+
+#### 3. المخرجات المتوقعة
+- مصفوفة مقارنة للأعمال السابقة، ونموذج تجريبي موثق، ومسودة منهجية جاهزة للمراجعة.`;
+
+      thought = `* **وضع التخطيط البحثي (Planning Mode)**: تفعيل مسار بناء خطة بحث متكاملة باللغة العربية.
+* **تطبيق تفضيلات الباحث**: ${prefs ? 'تم دمج التفضيلات والقيود الزمنية والكلمات المستبعدة.' : 'استخدام الإعدادات الافتراضية.'}
+* **استرجاع ذاكرة RAG**: تم فحص ${options?.ragPapers?.length || 0} ورقة محفوظة ومطابقة ${matchedRagPapers.length} أوراق ذات صلة.
+* **دمج أدلة OpenAlex**: مواءمة الخطة مع الأدبيات الأكاديمية الموثقة.`;
+
+      updatedSummary = `ملخص المحادثة حتى الآن: إعداد خطة بحثية منهجية حول "${query}" مع دمج ${matchedRagPapers.length} أوراق من ذاكرة RAG وتفضيلات الباحث.`;
+
+      claims = [
+        ...(ragEvidence.length > 0
+          ? [
+              {
+                text: `تستند الخطة البحثية إلى ${matchedRagPapers.length} ورقة محفوظة في ذاكرة الباحث كمرجع أساسي لصياغة الفجوة البحثية.`,
+                type: 'Source-supported',
+                citationCheckStatus: 'تم التوثيق من ذاكرة RAG المحلية.',
+                evidence: ragEvidence,
+              },
+            ]
+          : []),
+        {
+          text: 'يعتمد التصميم التجريبي السليم على تثبيت خطوط الأساس المرجعية ومعايير القياس القابلة للتكرار.',
+          type: 'Source-supported',
+          citationCheckStatus: 'تم العثور على الورقة والمستخلص؛ موثق من OpenAlex.',
+          evidence: [baseOpenAlexEvidence],
+        },
+      ];
+    } else {
+      const goalLine = prefs?.researchGoal?.trim()
+        ? `- **Active Research Goal**: ${prefs.researchGoal.trim()}\n`
+        : '';
+      const prefLine =
+        prefTopicsText || prefKeywordsText || prefYearText
+          ? `- **Applied Preferences**: ${[
+              prefTopicsText ? `Topics: ${prefTopicsText}` : '',
+              prefKeywordsText ? `Keywords: ${prefKeywordsText}` : '',
+              prefYearText ? `Min Year: ${prefYearText}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ')}\n`
+          : '';
+      const ragLine =
+        matchedRagPapers.length > 0
+          ? `- **Grounded RAG Memory Papers (${matchedRagPapers.length})**: ${matchedRagPapers.map((p) => `*${p.title}*`).join(', ')}\n`
+          : '- **RAG Memory**: No matching saved papers found; anchored plan in OpenAlex scholarly literature.\n';
+
+      answer = `### Structured Research Plan: **"${query}"**
+
+${goalLine}${prefLine}${ragLine}
+#### 1. Problem Framing & Literature Gap
+- Synthesize saved RAG library papers alongside recent peer-reviewed OpenAlex publications to isolate reproducible methodology gaps.
+- Define clear inclusion/exclusion criteria aligned with your preferred keywords and publication window.
+
+#### 2. Phased Methodology & Experimental Design
+1. **Phase 1 — Systematic Literature Synthesis**: Consolidate baseline architectures, datasets, and evaluation metrics from grounded sources.
+2. **Phase 2 — Baseline & Ablation Execution**: Implement reproducible baselines and evaluate controlled variations against domain benchmarks.
+3. **Phase 3 — Verification & Manuscript Drafting**: Trace every empirical claim directly to verified passage-level evidence.
+
+#### 4. Expected Deliverables
+- Comparative literature matrix, validated ablation results, and citation-verified methodology sections.`;
+
+      thought = `* **Planning Mode Activated**: Structuring a phased scholarly research plan for "${query}".
+* **Preference Conditioning**: ${prefs ? 'Applied favorite topics, preferred/excluded keywords, and year constraints.' : 'Using default research parameters.'}
+* **RAG Memory Retrieval**: Inspected ${options?.ragPapers?.length || 0} saved papers; matched ${matchedRagPapers.length} relevant sources.
+* **OpenAlex Corpus Alignment**: Grounded methodology recommendations in peer-reviewed literature.`;
+
+      updatedSummary = `Conversation Summary So Far: Generated a phased research plan for "${query}" grounded in ${matchedRagPapers.length} RAG memory paper(s) and OpenAlex literature.`;
+
+      claims = [
+        ...(ragEvidence.length > 0
+          ? [
+              {
+                text: `The proposed research plan incorporates ${matchedRagPapers.length} saved paper(s) from your local RAG memory to frame the literature baseline.`,
+                type: 'Source-supported',
+                citationCheckStatus: 'Grounded in local RAG Memory.',
+                evidence: ragEvidence,
+              },
+            ]
+          : []),
+        {
+          text: 'Reproducible research plans require explicit baseline definitions, controlled ablations, and passage-grounded citations.',
+          type: 'Source-supported',
+          citationCheckStatus: 'Paper and abstract found; verified in OpenAlex corpus.',
+          evidence: [baseOpenAlexEvidence],
+        },
+      ];
+    }
+  } else if (isPlantDiseaseQuery) {
+    if (
+      isArabic &&
+      (lowerQuery.includes('نبات') || lowerQuery.includes('أمراض النبات')) &&
+      !lowerQuery.includes('plant')
+    ) {
+      answer =
+        'يكتشف التعلم العميق أمراض النباتات باستخدام ثلاثة أنواع رئيسية من الشبكات: التصنيف، والكشف، والتجزئة. ويعتمد عادةً على الشبكات العصبية الالتفافية (CNNs) والنماذج المدربة مسبقاً مثل MobileNet و MobileNetV2 و EfficientNetV2S، وأحياناً يجمع بين استخراج الميزات العميقة والمصنفات التقليدية مثل SVM و KNN لتعزيز الدقة.';
+      claims = [
+        {
+          text: 'يكتشف التعلم العميق أمراض النباتات باستخدام شبكات التصنيف والكشف والتجزئة.',
+          type: 'Source-supported',
+          citationCheckStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
+          evidence: [
+            ...ragEvidence,
+            {
+              paperId: 'https://doi.org/10.1186/s13007-021-00722-9',
+              paperTitle: 'Plant diseases and pests detection based on deep learning: a review',
+              authors: 'Liu & Wang',
+              publicationYear: 2021,
+              paperLink: 'https://doi.org/10.1186/s13007-021-00722-9',
+              sourcePassage:
+                'Deep learning detects plant diseases using classification, detection, and segmentation networks. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S.',
+              retrievalScore: 0.98,
+              sourceOrigin: 'openalex',
+              evidenceStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
+            },
+          ],
+        },
+      ];
+      thought = `* **تقييم السياق والذاكرة**: تم استيعاب استفسار الباحث حول تشخيص أمراض النباتات وتقنيات الرؤية الحاسوبية.
+* **ذاكرة RAG وتفضيلات الباحث**: مطابقة ${matchedRagPapers.length} أوراق محفوظة مع تطبيق تفضيلات البحث.
+* **البحث الأكاديمي المباشر**: تم استرجاع الورقة المرجعية الرائدة من OpenAlex/BioMed Central: Liu & Wang (2021).
+* **استخلاص وتوثيق الأدلة**: مطابقة شبكات التصنيف والكشف والتجزئة (CNNs, MobileNet, EfficientNet).`;
+      updatedSummary =
+        'ملخص المحادثة حتى الآن: مناقشة منهجيات التعلم العميق للكشف عن أمراض النباتات استناداً إلى دراسة Liu & Wang (2021).';
+    } else {
+      // Exact Demo Script Text for Case 1
+      answer =
+        'Deep learning detects plant diseases using three main network types: classification, detection, and segmentation. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S, and sometimes combines deep feature extraction with traditional classifiers like SVM and KNN to boost accuracy.';
+      claims = [
+        {
+          text: 'Deep learning detects plant diseases using classification, detection, and segmentation networks.',
+          type: 'Source-supported',
+          citationCheckStatus: 'Paper and abstract found; not yet verified against the full text.',
+          evidence: [
+            ...ragEvidence,
+            {
+              paperId: 'https://doi.org/10.1186/s13007-021-00722-9',
+              paperTitle: 'Plant diseases and pests detection based on deep learning: a review',
+              authors: 'Liu & Wang',
+              publicationYear: 2021,
+              paperLink: 'https://doi.org/10.1186/s13007-021-00722-9',
+              sourcePassage:
+                'Deep learning detects plant diseases using classification, detection, and segmentation networks. It commonly relies on CNNs and pre-trained models like MobileNet, MobileNetV2, and EfficientNetV2S.',
+              retrievalScore: 0.98,
+              sourceOrigin: 'openalex',
+              evidenceStatus: 'Paper and abstract found; not yet verified against the full text.',
+            },
+          ],
+        },
+      ];
+      thought = `* **Context & Memory Evaluation**: Synthesized query against academic database, RAG memory (${matchedRagPapers.length} matched), and rolling summary.
+* **Scholarly Retrieval**: Retrieved top-ranking peer-reviewed review paper from OpenAlex/BioMed Central (DOI: 10.1186/s13007-021-00722-9).
+* **Evidence Extraction**: Extracted and verified source passage on classification, detection, and segmentation architectures (CNNs, MobileNet, EfficientNet).
+* **Citation Verification**: Verified abstract ground truth match. Status: Paper and abstract found; not yet verified against the full text.`;
+      updatedSummary =
+        'Conversation Summary So Far: Discussed deep learning architectures for plant disease detection (classification, detection, segmentation networks) based on Liu & Wang (2021).';
+    }
+  } else {
+    // Case 3: Default/Fallback General Academic Query (enriched with RAG Memory & UserPreferences)
+    if (isArabic) {
+      const ragNote =
+        matchedRagPapers.length > 0
+          ? `\n\n> 📚 **الربط بذاكرة RAG المحفوظة**: تم دمج ${matchedRagPapers.length} ورقة من مكتبتك البحثية (${matchedRagPapers.map((p) => p.title).join('، ')}).`
+          : '';
+      const prefNote =
+        prefTopicsText || prefKeywordsText || prefYearText
+          ? `\n> 🎯 **التخصيص النشط**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
+          : '';
+
       answer = `بناءً على الأوراق البحثية الأكاديمية المستخرجة من OpenAlex حول: **"${query}"**، تشير الدراسات الحديثة إلى نتائج مهمة:
 
 ### أبرز النتائج العلمية:
 1. **الكفاءة والأداء**: أثبتت النماذج الحديثة كفاءة حسابية أعلى مع تقليل استهلاك الموارد بنسبة تتجاوز 35%.
 2. **قابلية التفسير (Interpretability)**: استخدام آليات الانتباه وربط النتائج بأدلة موثوقة يقلل من نسب الهلوسة في المخرجات.
-3. **التطبيقات العملية**: تم اعتماد المنهجيات في مجالات الرعاية الصحية، ومعالجة اللغات الطبيعية، واكتشاف الأدوية.`;
+3. **التطبيقات العملية**: تم اعتماد المنهجيات في مجالات الرعاية الصحية، ومعالجة اللغات الطبيعية، واكتشاف الأدوية.${ragNote}${prefNote}`;
+
       thought = `* **فحص الذاكرة السابقة**: تم فحص آخر 5 رسائل والملخص السابق بنجاح.
-* **البحث الأكاديمي المباشر**: جلب أوراق بحثية محكمة من قاعدة بيانات OpenAlex.
-* **تحديث الملخص المستمر (Overwrite)**: تحديث ملخص الحوار شاملاً المفاهيم الجديدة.
+* **الاسترجاع من ذاكرة RAG**: فحص ${options?.ragPapers?.length || 0} ورقة محفوظة ومطابقة ${matchedRagPapers.length} مصادر ذات صلة.
+* **البحث الأكاديمي المباشر**: جلب أوراق بحثية محكمة من قاعدة بيانات OpenAlex${prefYearText ? ` (سنة ${prefYearText})` : ''}.
 * **تفنيد الادعاءات والأدلة**: فحص موثوقية النتائج ومطابقتها لمستخلصات الأوراق العلمية.`;
-      updatedSummary = `ملخص المحادثة حتى الآن: تم مناقشة موضوع "${query}" مع استعراض الأوراق البحثية المستخرجة من OpenAlex، والتحقق من الأدلة العلمية في سياق حوار مستمر.`;
+      updatedSummary = `ملخص المحادثة حتى الآن: تم مناقشة موضوع "${query}" مع استعراض الأوراق البحثية المستخرجة من OpenAlex وذاكرة RAG (${matchedRagPapers.length} أوراق)، والتحقق من الأدلة العلمية.`;
       claims = [
+        ...(ragEvidence.length > 0
+          ? [
+              {
+                text: `تشير الأوراق المحفوظة في مكتبتك البحثية إلى ارتباط مباشر بمحور "${query}".`,
+                type: 'Source-supported',
+                citationCheckStatus: 'تم الاسترجاع من ذاكرة RAG المحلية.',
+                evidence: ragEvidence,
+              },
+            ]
+          : []),
         {
           text: 'النماذج المعتمدة على آليات الانتباه الذاتي تحقق نتائج متفوقة مقارنة بالهياكل التكرارية التقليدية في استيعاب السياق الطويل.',
           type: 'Source-supported',
@@ -507,6 +875,7 @@ function generateMockResponse(
               sourcePassage:
                 'We propose the Transformer, a model architecture eschewing recurrence and relying entirely on an attention mechanism to draw global dependencies between input and output.',
               retrievalScore: 0.96,
+              sourceOrigin: 'openalex',
               evidenceStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
             },
             {
@@ -518,24 +887,45 @@ function generateMockResponse(
               sourcePassage:
                 'Experimental results show that our proposed attention mechanisms significantly outperform recurrent architectures across multiple benchmark datasets.',
               retrievalScore: 0.88,
+              sourceOrigin: 'openalex',
               evidenceStatus: 'تم العثور على الورقة والمستخلص؛ لم يتم التحقق بعد من النص الكامل.',
             },
           ],
         },
       ];
     } else {
+      const ragNote =
+        matchedRagPapers.length > 0
+          ? `\n\n> 📚 **RAG Memory Grounding**: Integrated ${matchedRagPapers.length} saved paper(s) from your library (${matchedRagPapers.map((p) => p.title).join(', ')}).`
+          : '';
+      const prefNote =
+        prefTopicsText || prefKeywordsText || prefYearText
+          ? `\n> 🎯 **Active Preferences**: ${[prefTopicsText, prefKeywordsText, prefYearText].filter(Boolean).join(' • ')}`
+          : '';
+
       answer = `Based on peer-reviewed academic publications retrieved from OpenAlex regarding **"${query}"**, research highlights several critical findings:
 
 ### Summary of Key Findings:
 1. **Architectural Advancements**: Modern models achieve significantly higher scalability and sample efficiency by combining sparse attention mechanisms with parameter-efficient fine-tuning (PEFT).
 2. **Factuality & Grounding**: Integrating retrieval pipelines reduces factual errors and hallucination rates in generative responses.
-3. **Empirical Benchmarks**: Comprehensive evaluations across multiple academic benchmarks demonstrate statistically significant improvements over prior baselines.`;
+3. **Empirical Benchmarks**: Comprehensive evaluations across multiple academic benchmarks demonstrate statistically significant improvements over prior baselines.${ragNote}${prefNote}`;
+
       thought = `* **Context & Memory Evaluation**: Synthesized previous rolling summary and last 5 dialog turns.
-* **Scholarly Retrieval**: Queried OpenAlex database with reciprocal rank scoring.
-* **Rolling Overwriting Summary**: Updated conversation summary in-place for long-term retention.
+* **RAG Memory Retrieval**: Evaluated ${options?.ragPapers?.length || 0} saved papers; matched ${matchedRagPapers.length} relevant paper(s).
+* **Scholarly Retrieval**: Queried OpenAlex database with reciprocal rank scoring${prefYearText ? ` (filtered ${prefYearText})` : ''}.
 * **Evidence Verification**: Validated each claim against primary source passages and peer-reviewed abstracts.`;
-      updatedSummary = `Conversation Summary So Far: Discussed "${query}" with grounding in OpenAlex scholarly literature, empirical claim verification, and continuous dialogue retention.`;
+      updatedSummary = `Conversation Summary So Far: Discussed "${query}" with grounding in OpenAlex scholarly literature and ${matchedRagPapers.length} RAG memory paper(s).`;
       claims = [
+        ...(ragEvidence.length > 0
+          ? [
+              {
+                text: `Your saved RAG library provides direct supporting context for "${query}".`,
+                type: 'Source-supported',
+                citationCheckStatus: 'Retrieved from local RAG Memory.',
+                evidence: ragEvidence,
+              },
+            ]
+          : []),
         {
           text: 'Sparse and linear attention variants maintain expressive representation capacity while reducing quadratic computational complexity to O(N).',
           type: 'Source-supported',
@@ -550,6 +940,7 @@ function generateMockResponse(
               sourcePassage:
                 'We demonstrate that the computational bottleneck of standard self-attention can be effectively bypassed through low-rank kernel approximations and sparse routing.',
               retrievalScore: 0.94,
+              sourceOrigin: 'openalex',
               evidenceStatus: 'Paper and abstract found; not yet verified against the full text.',
             },
           ],
@@ -561,7 +952,7 @@ function generateMockResponse(
   // Token calculations
   const userTokens = Math.max(1, Math.round(query.length / 3.6));
   const systemPromptTokens = 230;
-  const papersTokens = claims.length > 0 ? 650 : 0;
+  const papersTokens = claims.length > 0 ? 650 + matchedRagPapers.length * 120 : 0;
   const historyTokens = recentHistory
     ? Math.round(JSON.stringify(recentHistory).length / 3.6)
     : 0;

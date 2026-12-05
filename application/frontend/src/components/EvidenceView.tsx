@@ -8,14 +8,21 @@ import {
   DownOutlined,
   FileSearchOutlined,
   FilePdfOutlined,
+  DatabaseOutlined,
+  CheckOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import type { ClaimResponse, EvidenceResponse } from '../types';
+import { evidenceToRagPaper } from '../services/ragStorage';
 
 const { Text } = Typography;
 
 export interface EvidenceViewProps {
   claims: ClaimResponse[];
   language?: 'auto' | 'en' | 'ar';
+  savedPaperIds?: Set<string>;
+  onSavePaper?: (ev: EvidenceResponse) => void;
+  savingPaperId?: string | null;
 }
 
 /**
@@ -59,7 +66,13 @@ function formatPaperCitation(ev: EvidenceResponse): string {
   return 'Academic Publication';
 }
 
-export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = 'en' }) => {
+export const EvidenceView: React.FC<EvidenceViewProps> = ({
+  claims,
+  language = 'en',
+  savedPaperIds,
+  onSavePaper,
+  savingPaperId,
+}) => {
   // Track open/collapsed state per claim index. Default first claim open if claims exist.
   const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>(() => {
     const initial: Record<number, boolean> = {};
@@ -122,7 +135,11 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
   };
 
   return (
-    <div className="evidence-view-container" style={{ marginTop: 14, width: '100%' }}>
+    <div
+      className="evidence-view-container"
+      dir={isArabic ? 'rtl' : 'ltr'}
+      style={{ marginTop: 14, width: '100%' }}
+    >
       {/* Embedded accessible styles for focus rings, high contrast, and reflow */}
       <style>{`
         .evidence-view-container {
@@ -450,6 +467,16 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     {claim.evidence.map((ev, evIdx) => {
                       const paperCitation = formatPaperCitation(ev);
+                      const canonicalId = evidenceToRagPaper(ev).id;
+                      const isSaved = Boolean(
+                        savedPaperIds &&
+                          (savedPaperIds.has(canonicalId) ||
+                            (ev.paperId && savedPaperIds.has(ev.paperId)))
+                      );
+                      const isSaving = Boolean(
+                        savingPaperId &&
+                          (savingPaperId === canonicalId || savingPaperId === ev.paperId)
+                      );
                       const statusText =
                         ev.evidenceStatus === 'verified'
                           ? (isArabic ? 'تم التحقق في قاعدة بيانات OpenAlex' : 'Verified in OpenAlex corpus')
@@ -478,6 +505,22 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                             </div>
 
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {ev.sourceOrigin === 'rag_memory' && (
+                                <Tag
+                                  icon={<DatabaseOutlined />}
+                                  style={{
+                                    fontSize: '11px',
+                                    margin: 0,
+                                    fontWeight: 600,
+                                    borderRadius: 9999,
+                                    background: '#ECFDF5',
+                                    color: '#065F46',
+                                    border: '1px solid #6EE7B7',
+                                  }}
+                                >
+                                  {isArabic ? 'من ذاكرة البحث (RAG)' : 'From RAG Memory'}
+                                </Tag>
+                              )}
                               {ev.quoteLocation && (
                                 <Tag style={{ fontSize: '11px', margin: 0, fontWeight: 600, borderRadius: 9999, background: '#EFF6FF', color: '#1D4ED8', border: '1px solid #BFDBFE' }}>
                                   📍 {isArabic ? `الموضع: ${ev.quoteLocation}` : `Location: ${ev.quoteLocation}`}
@@ -686,6 +729,53 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                                 <ExportOutlined aria-hidden="true" style={{ fontSize: '11px' }} />
                                 <span className="sr-only"> (opens in a new tab)</span>
                               </a>
+                            )}
+
+                            {onSavePaper && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!isSaved && !isSaving) {
+                                    onSavePaper(ev);
+                                  }
+                                }}
+                                disabled={isSaved || isSaving}
+                                aria-pressed={isSaved}
+                                aria-label={
+                                  isSaved
+                                    ? (isArabic ? 'محفوظ في ذاكرة البحث' : 'Saved in RAG Memory')
+                                    : (isArabic ? 'حفظ الورقة في ذاكرة البحث' : 'Save paper to RAG Memory')
+                                }
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  padding: '6px 14px',
+                                  borderRadius: '6px',
+                                  backgroundColor: isSaved ? '#E8F5E9' : '#F2F6F3',
+                                  color: isSaved ? '#1B5E20' : '#3C5245',
+                                  border: isSaved ? '1px solid #A5D6A7' : '1px solid #B7CBBF',
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  cursor: isSaved ? 'default' : isSaving ? 'wait' : 'pointer',
+                                  transition: 'background-color 0.2s, border-color 0.2s',
+                                }}
+                              >
+                                {isSaving ? (
+                                  <SyncOutlined spin aria-hidden="true" style={{ fontSize: '12px' }} />
+                                ) : isSaved ? (
+                                  <CheckOutlined aria-hidden="true" style={{ fontSize: '12px' }} />
+                                ) : (
+                                  <DatabaseOutlined aria-hidden="true" style={{ fontSize: '12px' }} />
+                                )}
+                                <span>
+                                  {isSaving
+                                    ? (isArabic ? 'جاري الحفظ...' : 'Saving to RAG...')
+                                    : isSaved
+                                      ? (isArabic ? 'محفوظ في الذاكرة ✓' : 'Saved in RAG ✓')
+                                      : (isArabic ? 'حفظ في الذاكرة' : 'Save to RAG')}
+                                </span>
+                              </button>
                             )}
                           </div>
                         </div>
