@@ -181,7 +181,7 @@ html, body, #root {
 
 /* Scientific Markdown Styling - Compact & Elegant Proportions */
 .markdown-content {
-  font-size: 13.5px;
+  font-size: 16.5px;
   line-height: 1.6;
   color: inherit;
 }
@@ -199,7 +199,7 @@ html, body, #root {
 }
 
 .markdown-content h1 {
-  font-size: 16px;
+  font-size: 19px;
   margin-top: 0.9rem;
   margin-bottom: 0.45rem;
   font-weight: 700;
@@ -207,7 +207,7 @@ html, body, #root {
 }
 
 .markdown-content h2 {
-  font-size: 15px;
+  font-size: 18px;
   margin-top: 0.8rem;
   margin-bottom: 0.4rem;
   font-weight: 700;
@@ -215,7 +215,7 @@ html, body, #root {
 }
 
 .markdown-content h3 {
-  font-size: 14px;
+  font-size: 17px;
   margin-top: 0.7rem;
   margin-bottom: 0.35rem;
   font-weight: 600;
@@ -223,7 +223,7 @@ html, body, #root {
 }
 
 .markdown-content h4 {
-  font-size: 13px;
+  font-size: 16px;
   margin-top: 0.6rem;
   margin-bottom: 0.3rem;
   font-weight: 600;
@@ -244,7 +244,7 @@ html, body, #root {
 
 .markdown-content li {
   margin-bottom: 0.25rem;
-  font-size: 13px;
+  font-size: 16px;
 }
 
 .markdown-content code {
@@ -253,7 +253,7 @@ html, body, #root {
   padding: 2px 5px;
   border-radius: 5px;
   font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', Consolas, monospace;
-  font-size: 11.5px;
+  font-size: 14.5px;
   border: 1px solid var(--sage-200);
 }
 
@@ -264,7 +264,7 @@ html, body, #root {
   border-radius: 10px;
   overflow-x: auto;
   margin: 0.65rem 0;
-  font-size: 12px;
+  font-size: 15px;
   border: 1px solid rgba(126, 159, 139, 0.3);
 }
 
@@ -275,7 +275,7 @@ html, body, #root {
   background: var(--sage-50);
   border-radius: 0 6px 6px 0;
   margin: 0.65rem 0;
-  font-size: 12px;
+  font-size: 15px;
   font-style: italic;
 }
 
@@ -289,7 +289,7 @@ html, body, #root {
   border-collapse: collapse;
   width: 100%;
   margin: 0.65rem 0;
-  font-size: 12px;
+  font-size: 15px;
 }
 
 .markdown-content th,
