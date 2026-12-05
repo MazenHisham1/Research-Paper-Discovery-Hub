@@ -37,9 +37,12 @@ An advanced, human-centered AI platform (**HCAI**) for exploring, synthesizing, 
 ## 🌟 Overview & Highlights
 
 - **Academic Grounding**: Synthesizes literature from real scientific papers fetched in real-time via the OpenAlex API with verified titles, DOIs, publication years, and abstract evidence.
+- **Silent Per-Browser In-Memory RAG & Future Planning**: Automatically indexes discovered papers silently in each user's private browser storage (`IndexedDB` + `guestSessionId` UUID, strictly isolated per browser) and retrieves them in-memory on the server using bilingual EN/AR BM25 + optional Gemini embeddings + a lightweight Paper-Concept Graph to support follow-up synthesis and future research planning.
+- **Personalized Research Preferences**: Configure favorite topics, preferred/excluded keywords, minimum publication year, and research goals inside **Settings → Research Preferences** to tailor OpenAlex queries, result ranking, and starter recommendations.
+- **Model-Aware Thinking / Reasoning Level Control**: A dropdown menu right next to the Send button lets you choose `Auto`, `Off (Fast)`, `Low`, `Medium`, or `High`, automatically adapting to each Gemini or OpenRouter model's reasoning capabilities (and disabling/clamping unsupported levels safely).
 - **Dual AI Provider Architecture**:
-  - **Google Gemini**: Official integration with Gemini 2.5 Flash, thinking models, and citation formatting.
-  - **OpenRouter**: Dynamic access to top reasoning and frontier models (DeepSeek R1, Claude 3.5 Sonnet, Llama 3.3, Mistral, Qwen, etc.).
+  - **Google Gemini**: Official integration with Gemini 2.5 Flash/Pro, Gemini 3.x preview models, thinking level/budget controls, and citation formatting.
+  - **OpenRouter**: Dynamic access to top reasoning and frontier models with automatic `supported_parameters` reasoning capability detection.
 - **Real-Time Token Streaming**: Server-Sent Events (SSE) streaming answers chunk by chunk with token usage breakdowns and collapsible reasoning/chain-of-thought blocks.
 - **Interactive UI**: Ant Design X components, voice dictation, file attachments, copy/markdown rendering, and full Arabic/English bilingual support with automatic RTL/LTR switching.
 - **Offline / Mock Mode**: A built-in offline simulation mode allowing complete UI and feature evaluation without needing active API keys.
@@ -54,12 +57,14 @@ The repository is organized cleanly into the executable software application and
 Research-Paper-Discovery-Hub/
 ├── application/                         # 🚀 Core Application Codebase
 │   ├── frontend/                        # React 19 + TypeScript + Vite + Ant Design X UI
-│   │   ├── src/                         # Components, services, styling, hooks
+│   │   ├── src/                         # Components, services (api, ragStorage), styling
 │   │   ├── public/                      # Static assets & icons
 │   │   ├── package.json                 # Frontend dependencies & scripts
 │   │   └── vite.config.ts               # Vite configuration (port 3000)
 │   ├── server/                          # ⚡ Node.js Real-time Streaming API Server
-│   │   ├── server.mjs                   # OpenAlex + Gemini + OpenRouter proxy & SSE stream
+│   │   ├── server.mjs                   # OpenAlex + Gemini + OpenRouter proxy, thinking controls & SSE
+│   │   ├── ragMemory.mjs                # Bilingual EN/AR in-memory BM25 + vector + graph RAG engine
+│   │   ├── tests/                       # Node.js built-in unit & integration tests (`npm test`)
 │   │   ├── package.json                 # Server scripts
 │   │   └── .env.example                 # Server environment variables template
 │   ├── ResearchHub/                     # 🛡️ ASP.NET Core 10 Web API (.NET C# Backend)
@@ -209,20 +214,35 @@ pnpm dev
    - The AI models answer strictly grounded in the retrieved literature.
    - Clickable citation tags display paper abstracts, author lists, publication years, and external DOI links.
 
-2. **Real-Time Streaming & Thinking Process**:
+2. **Real-Time Streaming & Model-Aware Thinking Control**:
    - Responses stream in real-time via SSE.
-   - For reasoning models (e.g., DeepSeek R1, Gemini Thinking), the thoughts are rendered inside a collapsible glass block.
+   - Choose `Auto`, `Off (Fast)`, `Low`, `Medium`, or `High` from the reasoning dropdown next to the Send button — automatically adapted to each Gemini (`thinkingBudget` / `thinkingLevel`) and OpenRouter (`reasoning`) model's capabilities.
+   - For reasoning-enabled requests, thoughts are rendered inside a collapsible glass block.
 
-3. **Dual Provider & Dynamic Model Switching**:
-   - Seamlessly switch between Google Gemini and OpenRouter directly from the chat header dropdown.
-   - Dynamic model fetching populates the latest available free and premium models.
+3. **Silent Per-User In-Memory RAG & Research Preferences**:
+   - Discovered papers are silently saved per browser (`IndexedDB` + `guestSessionId` UUID, isolated per user) and indexed in-memory on the server (BM25 + optional Gemini embeddings + Paper-Concept Graph) to power follow-up questions and future research planning in both English and Arabic.
+   - Customize favorite topics, preferred/excluded keywords, minimum publication year, and research goals under **Settings → Research Preferences**.
 
-4. **Speech-to-Text & Multimodal Inputs**:
+4. **Dual Provider & Dynamic Model Switching**:
+   - Seamlessly switch between Google Gemini and OpenRouter from Settings, with reasoning/non-reasoning indicators on every model.
+   - Dynamic model fetching populates the latest available free models along with their reasoning support metadata.
+
+5. **Speech-to-Text & Multimodal Inputs**:
    - Built-in microphone audio recording for voice questions.
    - Attach PDF research papers or images for contextual analysis.
 
-5. **Ant Design X 3D Ambient Glass UI**:
+6. **Ant Design X 3D Ambient Glass UI**:
    - Modern curved layout, floating message cards, adaptive dark/light contrast, and auto-scroll with manual override detection.
+
+### 🧪 Running Automated Tests
+```bash
+# Backend unit & integration tests (Node built-in test runner)
+npm test --prefix application/server
+
+# Frontend lint & production TypeScript build
+pnpm --prefix application/frontend lint
+pnpm --prefix application/frontend build
+```
 
 ---
 
@@ -282,6 +302,11 @@ cp .env.example .env.local
 - **`OpenAlex__ApiKey`**: مفتاح OpenAlex للبحث في الأوراق البحثية العلمية (مجاني من [OpenAlex](https://openalex.org/)).
 
 > **ملاحظة**: لو مش معاك مفاتيح API حالياً، التطبيق فيه **Mock / Demo Mode** تقدر تفعله من الإعدادات ⚙️ وهيشتغل معاك بالكامل ببيانات وأوراق بحثية تجريبية للتجربة السريعة!
+
+### أبرز المزايا المضافة حديثاً:
+- **ذاكرة بحثية ذكية وتلقائية في الخلفية (Silent In-Memory RAG)**: يتم حفظ الأوراق البحثية التي يعثر عليها المستخدم تلقائياً وبصمت داخل متصفحه (`IndexedDB` مع عزل كل مستخدم بـ `guestSessionId`) واسترجاعها باللغتين العربية والإنجليزية لمساعدته في الأسئلة اللاحقة وخطط البحث المستقبلية (**Future Planning**).
+- **تفضيلات البحث (Research Preferences)**: من **الإعدادات ← تفضيلات البحث** يمكنك تحديد المجالات المفضلة، الكلمات المفتاحية المفضلة أو المستبعدة، أقدم سنة نشر، وهدفك البحثي لتوجيه البحث وترتيب النتائج واقتراحات البداية.
+- **التحكم في مستوى التفكير (Thinking Level Dropdown)**: قائمة منسدلة بجانب زر الإرسال لاختيار مستوى التفكير (`تلقائي`، `إيقاف التفكير / سريع`، `منخفض`، `متوسط`، `عميق`) تتكيّف تلقائياً مع قدرات كل موديل في Gemini و OpenRouter.
 
 #### 4. تشغيل التطبيق بأمر واحد:
 من المجلد الرئيسي للمشروع، نفذ الأمر التالي:
