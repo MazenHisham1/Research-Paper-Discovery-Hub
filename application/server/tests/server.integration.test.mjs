@@ -6,6 +6,10 @@ import handleRequest, {
   buildFinalClaims,
   buildPrompt,
   searchOpenAlex,
+  normalizeThinkingLevel,
+  buildGeminiThinkingConfig,
+  buildOpenRouterReasoning,
+  getModelThinkingCapabilities,
 } from '../server.mjs';
 import { clearRagSessionCache } from '../ragMemory.mjs';
 
@@ -597,5 +601,474 @@ test('POST /api/chat/ask falls back to RAG literature synthesis when LLM fails a
     const disabledEvents = parseSseEvents(disabledRes.rawBody);
     const disabledDone = disabledEvents.find((e) => e.type === 'done');
     assert.ok(disabledDone.answer.includes("couldn't find relevant papers in OpenAlex"));
+  });
+});
+
+test('normalizeThinkingLevel, buildGeminiThinkingConfig, and buildOpenRouterReasoning handle all model families and edge cases', () => {
+  assert.equal(normalizeThinkingLevel(undefined), 'auto');
+  assert.equal(normalizeThinkingLevel(null), 'auto');
+  assert.equal(normalizeThinkingLevel('invalid'), 'auto');
+  assert.equal(normalizeThinkingLevel(' HIGH '), 'high');
+  assert.equal(normalizeThinkingLevel('Off'), 'off');
+  assert.equal(normalizeThinkingLevel('medium'), 'medium');
+  assert.equal(normalizeThinkingLevel('low'), 'low');
+
+  // Gemini 3.x models
+  assert.equal(buildGeminiThinkingConfig('gemini-3.5-flash', 'auto'), undefined);
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-3.5-flash', 'off'), {
+    thinkingLevel: 'MINIMAL',
+    includeThoughts: false,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-3.8-flash', 'low'), {
+    thinkingLevel: 'LOW',
+    includeThoughts: true,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-3.5-flash', 'medium'), {
+    thinkingLevel: 'MEDIUM',
+    includeThoughts: true,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-3.5-flash', 'high'), {
+    thinkingLevel: 'HIGH',
+    includeThoughts: true,
+  });
+
+  // Gemini 2.5 and thinking models
+  assert.equal(buildGeminiThinkingConfig('gemini-2.5-flash', 'auto'), undefined);
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.5-flash', 'off'), {
+    thinkingBudget: 0,
+    includeThoughts: false,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.5-flash', 'low'), {
+    thinkingBudget: 1024,
+    includeThoughts: true,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.5-flash', 'medium'), {
+    thinkingBudget: 4096,
+    includeThoughts: true,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.5-flash', 'high'), {
+    thinkingBudget: 8192,
+    includeThoughts: true,
+  });
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.0-flash-thinking-exp', 'low'), {
+    thinkingBudget: 1024,
+    includeThoughts: true,
+  });
+
+  // Older Gemini models omit thinkingConfig
+  assert.equal(buildGeminiThinkingConfig('gemini-2.0-flash', 'high'), undefined);
+  assert.equal(buildGeminiThinkingConfig('gemini-1.5-flash', 'high'), undefined);
+  assert.equal(buildGeminiThinkingConfig('', 'high'), undefined);
+
+  // OpenRouter reasoning config
+  assert.equal(buildOpenRouterReasoning('auto'), undefined);
+  assert.equal(buildOpenRouterReasoning('unknown'), undefined);
+  assert.deepEqual(buildOpenRouterReasoning('off'), { enabled: false, exclude: true });
+  assert.deepEqual(buildOpenRouterReasoning('low'), { enabled: true, effort: 'low' });
+  assert.deepEqual(buildOpenRouterReasoning('medium'), { enabled: true, effort: 'medium' });
+  assert.deepEqual(buildOpenRouterReasoning('high'), { enabled: true, effort: 'high' });
+});
+
+test('POST /api/chat/ask with thinkingLevel: "off" sends thinkingBudget: 0 to Gemini 2.5 and suppresses thought SSE events', async () => {
+  let capturedGeminiBody = null;
+
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.includes(':streamGenerateContent')) {
+      capturedGeminiBody = JSON.parse(init.body);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                candidates: [{ content: { parts: [{ thought: true, text: 'Secret chain of thought' }] } }],
+              })}\n\n`
+            )
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: 'Hello! I am ready to assist.\n<<<METADATA>>>\n{"updatedSummary":"Greeted user.","claims":[]}\n<<<END_METADATA>>>',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              })}\n\n`
+            )
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  };
+
+  await withTestServer(async (baseUrl) => {
+    const res = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
+      userMessage: 'hello',
+      language: 'en',
+      model: 'gemini-2.5-flash',
+      apiKey: 'test-gemini-key',
+      thinkingLevel: 'off',
+    });
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(capturedGeminiBody.generationConfig?.thinkingConfig, {
+      thinkingBudget: 0,
+      includeThoughts: false,
+    });
+
+    const events = parseSseEvents(res.rawBody);
+    const thoughtEvents = events.filter((e) => e.type === 'thought');
+    assert.equal(thoughtEvents.length, 0);
+
+    const doneEvent = events.find((e) => e.type === 'done');
+    assert.ok(doneEvent);
+    assert.equal(doneEvent.thought, undefined);
+    assert.equal(doneEvent.usage.thinkingTokens, 0);
+  });
+});
+
+test('POST /api/chat/ask with thinkingLevel: "high" sends reasoning config to OpenRouter and streams thought events', async () => {
+  let capturedOpenRouterBody = null;
+
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
+      capturedOpenRouterBody = JSON.parse(init.body);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [{ delta: { reasoning: 'Deeply analyzing academic framing...' } }],
+              })}\n\n`
+            )
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        'Final answer ready.\n<<<METADATA>>>\n{"updatedSummary":"Greeted user with reasoning.","claims":[]}\n<<<END_METADATA>>>',
+                    },
+                  },
+                ],
+              })}\n\n`
+            )
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  };
+
+  await withTestServer(async (baseUrl) => {
+    const res = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
+      userMessage: 'hello',
+      language: 'en',
+      model: 'openrouter/free',
+      apiKey: 'test-openrouter-key',
+      thinkingLevel: 'high',
+    });
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(capturedOpenRouterBody.reasoning, {
+      enabled: true,
+      effort: 'high',
+    });
+
+    const events = parseSseEvents(res.rawBody);
+    const thoughtEvents = events.filter((e) => e.type === 'thought');
+    assert.equal(thoughtEvents.length, 1);
+    assert.equal(thoughtEvents[0].text, 'Deeply analyzing academic framing...');
+
+    const doneEvent = events.find((e) => e.type === 'done');
+    assert.ok(doneEvent);
+    assert.equal(doneEvent.thought, 'Deeply analyzing academic framing...');
+    assert.ok(doneEvent.usage.thinkingTokens > 0);
+  });
+});
+
+test('POST /api/chat/ask retries cleanly without thinkingConfig/reasoning on HTTP 400 rejection', async () => {
+  const geminiBodies = [];
+  const openRouterBodies = [];
+
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.includes(':streamGenerateContent')) {
+      const bodyObj = JSON.parse(init.body);
+      geminiBodies.push(bodyObj);
+      if (geminiBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Unknown field thinkingBudget in thinkingConfig' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return createMockGeminiSseResponse('Gemini retry succeeded!', {
+        updatedSummary: 'Gemini 400 fallback succeeded.',
+        claims: [],
+      });
+    }
+
+    if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
+      const bodyObj = JSON.parse(init.body);
+      openRouterBodies.push(bodyObj);
+      if (openRouterBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Unsupported parameter: reasoning' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        'OpenRouter retry succeeded!\n<<<METADATA>>>\n{"updatedSummary":"OpenRouter 400 fallback succeeded.","claims":[]}\n<<<END_METADATA>>>',
+                    },
+                  },
+                ],
+              })}\n\n`
+            )
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  };
+
+  await withTestServer(async (baseUrl) => {
+    // 1. Gemini 400 thinkingConfig fallback
+    const geminiRes = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
+      userMessage: 'hello',
+      language: 'en',
+      model: 'gemini-2.5-flash',
+      apiKey: 'test-gemini-key',
+      thinkingLevel: 'medium',
+    });
+    assert.equal(geminiRes.status, 200);
+    assert.equal(geminiBodies.length, 2);
+    assert.ok(geminiBodies[0].generationConfig?.thinkingConfig);
+    assert.equal(geminiBodies[1].generationConfig, undefined);
+    const geminiDone = parseSseEvents(geminiRes.rawBody).find((e) => e.type === 'done');
+    assert.equal(geminiDone.answer, 'Gemini retry succeeded!');
+
+    // 2. OpenRouter 400 reasoning fallback
+    const orRes = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
+      userMessage: 'hello',
+      language: 'en',
+      model: 'openrouter/free',
+      apiKey: 'test-openrouter-key',
+      thinkingLevel: 'low',
+    });
+    assert.equal(orRes.status, 200);
+    assert.equal(openRouterBodies.length, 2);
+    assert.deepEqual(openRouterBodies[0].reasoning, { enabled: true, effort: 'low' });
+    assert.equal(openRouterBodies[1].reasoning, undefined);
+    const orDone = parseSseEvents(orRes.rawBody).find((e) => e.type === 'done');
+    assert.equal(orDone.answer, 'OpenRouter retry succeeded!');
+  });
+});
+
+test('getModelThinkingCapabilities accurately classifies Gemini, curated OpenRouter, and dynamic supported_parameters models', () => {
+  // Gemini 3+
+  const g3 = getModelThinkingCapabilities('gemini-3.8-flash');
+  assert.equal(g3.supportsThinking, true);
+  assert.equal(g3.thinkingControl, 'levels');
+  assert.deepEqual(g3.supportedThinkingLevels, ['auto', 'off', 'low', 'medium', 'high']);
+
+  // Gemini 2.5 Flash
+  const g25Flash = getModelThinkingCapabilities('gemini-2.5-flash');
+  assert.equal(g25Flash.supportsThinking, true);
+  assert.equal(g25Flash.thinkingControl, 'levels');
+  assert.deepEqual(g25Flash.supportedThinkingLevels, ['auto', 'off', 'low', 'medium', 'high']);
+
+  // Gemini 2.5 Pro cannot fully turn off thinking
+  const g25Pro = getModelThinkingCapabilities('gemini-2.5-pro');
+  assert.equal(g25Pro.supportsThinking, true);
+  assert.equal(g25Pro.thinkingControl, 'levels');
+  assert.deepEqual(g25Pro.supportedThinkingLevels, ['auto', 'low', 'medium', 'high']);
+  assert.deepEqual(buildGeminiThinkingConfig('gemini-2.5-pro', 'off'), {
+    thinkingBudget: 128,
+    includeThoughts: false,
+  });
+
+  // Older Gemini
+  const g20 = getModelThinkingCapabilities('gemini-2.0-flash');
+  assert.equal(g20.supportsThinking, false);
+  assert.equal(g20.thinkingControl, 'none');
+  assert.deepEqual(g20.supportedThinkingLevels, []);
+
+  // OpenRouter curated defaults
+  const liquid = getModelThinkingCapabilities('liquid/lfm-3-1.7b:free');
+  assert.equal(liquid.supportsThinking, false);
+  assert.equal(liquid.thinkingControl, 'none');
+  assert.deepEqual(liquid.supportedThinkingLevels, []);
+
+  const nemotron = getModelThinkingCapabilities('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
+  assert.equal(nemotron.supportsThinking, true);
+  assert.equal(nemotron.thinkingControl, 'levels');
+  assert.deepEqual(nemotron.supportedThinkingLevels, ['auto', 'off', 'low', 'medium', 'high']);
+
+  const routerAuto = getModelThinkingCapabilities('openrouter/free');
+  assert.equal(routerAuto.supportsThinking, true);
+  assert.equal(routerAuto.thinkingControl, 'levels');
+
+  // Unknown model without supported_parameters defaults to none
+  const unknown = getModelThinkingCapabilities('acme/plain-chat-model:free');
+  assert.equal(unknown.supportsThinking, false);
+  assert.equal(unknown.thinkingControl, 'none');
+
+  // Dynamic OpenRouter supported_parameters overrides heuristics cleanly
+  const dynReasoning = getModelThinkingCapabilities('acme/custom-model:free', ['temperature', 'reasoning']);
+  assert.equal(dynReasoning.supportsThinking, true);
+  assert.equal(dynReasoning.thinkingControl, 'levels');
+  assert.deepEqual(dynReasoning.supportedThinkingLevels, ['auto', 'off', 'low', 'medium', 'high']);
+
+  const dynIncludeReasoning = getModelThinkingCapabilities('acme/custom-model-2:free', ['include_reasoning']);
+  assert.equal(dynIncludeReasoning.supportsThinking, true);
+  assert.equal(dynIncludeReasoning.thinkingControl, 'levels');
+
+  const dynNoReasoning = getModelThinkingCapabilities('nvidia/nemotron-custom:free', ['temperature', 'top_p']);
+  assert.equal(dynNoReasoning.supportsThinking, false);
+  assert.equal(dynNoReasoning.thinkingControl, 'none');
+  assert.deepEqual(dynNoReasoning.supportedThinkingLevels, []);
+});
+
+test('GET /api/chat/models returns thinking capability metadata and OpenRouter skips reasoning for unsupported models', async () => {
+  let capturedLiquidBody = null;
+
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr === 'https://openrouter.ai/api/v1/models') {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'acme/dynamic-thinker:free',
+              name: 'Dynamic Thinker',
+              context_length: 64000,
+              pricing: { prompt: '0', completion: '0' },
+              supported_parameters: ['temperature', 'reasoning'],
+            },
+            {
+              id: 'acme/dynamic-standard:free',
+              name: 'Dynamic Standard',
+              context_length: 32000,
+              pricing: { prompt: '0', completion: '0' },
+              supported_parameters: ['temperature'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
+      capturedLiquidBody = JSON.parse(init.body);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        'Fast answer without reasoning param.\n<<<METADATA>>>\n{"updatedSummary":"Fast reply.","claims":[]}\n<<<END_METADATA>>>',
+                    },
+                  },
+                ],
+              })}\n\n`
+            )
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  };
+
+  await withTestServer(async (baseUrl) => {
+    const modelsRes = await httpCall(baseUrl, 'GET', '/api/chat/models?refresh=true');
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = JSON.parse(modelsRes.rawBody);
+
+    assert.ok(Array.isArray(modelsJson.openRouterModels) && modelsJson.openRouterModels.length > 0);
+    assert.ok(Array.isArray(modelsJson.geminiModels) && modelsJson.geminiModels.length > 0);
+
+    for (const m of [...modelsJson.openRouterModels, ...modelsJson.geminiModels]) {
+      assert.equal(typeof m.supportsThinking, 'boolean', `Missing supportsThinking on ${m.id}`);
+      assert.ok(m.thinkingControl === 'none' || m.thinkingControl === 'levels', `Invalid thinkingControl on ${m.id}`);
+      assert.ok(Array.isArray(m.supportedThinkingLevels), `Missing supportedThinkingLevels on ${m.id}`);
+      assert.equal(typeof m.thinkingNote, 'string', `Missing thinkingNote on ${m.id}`);
+    }
+
+    const g25Pro = modelsJson.geminiModels.find((m) => m.id === 'gemini-2.5-flash');
+    assert.equal(g25Pro.supportsThinking, true);
+    assert.equal(g25Pro.thinkingControl, 'levels');
+
+    const g20 = modelsJson.geminiModels.find((m) => m.id === 'gemini-2.0-flash');
+    assert.equal(g20.supportsThinking, false);
+    assert.equal(g20.thinkingControl, 'none');
+
+    const liquid = modelsJson.openRouterModels.find((m) => m.id === 'liquid/lfm-3-1.7b:free');
+    assert.equal(liquid.supportsThinking, false);
+    assert.equal(liquid.thinkingControl, 'none');
+
+    const nemotron = modelsJson.openRouterModels.find(
+      (m) => m.id === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'
+    );
+    assert.equal(nemotron.supportsThinking, true);
+    assert.equal(nemotron.thinkingControl, 'levels');
+
+    // Sending thinkingLevel: 'high' to unsupported liquid model must NOT attach reasoning
+    const chatRes = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
+      userMessage: 'hello',
+      language: 'en',
+      model: 'liquid/lfm-3-1.7b:free',
+      apiKey: 'test-openrouter-key',
+      thinkingLevel: 'high',
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(capturedLiquidBody.reasoning, undefined);
   });
 });

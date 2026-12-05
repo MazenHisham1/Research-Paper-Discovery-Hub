@@ -91,7 +91,166 @@ const CANDIDATE_MODELS = [
   'gemini-3.5-flash',
 ];
 
-const CURATED_FREE_OPENROUTER_MODELS = [
+const VALID_THINKING_LEVELS = new Set(['auto', 'off', 'low', 'medium', 'high']);
+
+const GEMINI_3_THINKING_MAP = {
+  off: { thinkingLevel: 'MINIMAL', includeThoughts: false },
+  low: { thinkingLevel: 'LOW', includeThoughts: true },
+  medium: { thinkingLevel: 'MEDIUM', includeThoughts: true },
+  high: { thinkingLevel: 'HIGH', includeThoughts: true },
+};
+
+const GEMINI_25_THINKING_MAP = {
+  off: { thinkingBudget: 0, includeThoughts: false },
+  low: { thinkingBudget: 1024, includeThoughts: true },
+  medium: { thinkingBudget: 4096, includeThoughts: true },
+  high: { thinkingBudget: 8192, includeThoughts: true },
+};
+
+const OPENROUTER_REASONING_MAP = {
+  off: { enabled: false, exclude: true },
+  low: { enabled: true, effort: 'low' },
+  medium: { enabled: true, effort: 'medium' },
+  high: { enabled: true, effort: 'high' },
+};
+
+const OPENROUTER_REASONING_MODEL_RE =
+  /(nemotron|gemma-4|ernie-5|ling-3|particle-1|flint|deepseek-r1|qwq|qwen3|\bo1\b|\bo3\b|\bo4\b|claude-3\.7|claude-4|thinking|reasoning)/i;
+
+/**
+ * Normalize thinking/reasoning level to one of auto|off|low|medium|high.
+ * @param {unknown} level
+ * @returns {'auto' | 'off' | 'low' | 'medium' | 'high'}
+ */
+function normalizeThinkingLevel(level) {
+  if (typeof level !== 'string') return 'auto';
+  const normalized = level.trim().toLowerCase();
+  return VALID_THINKING_LEVELS.has(normalized) ? normalized : 'auto';
+}
+
+/**
+ * Determine model-specific thinking/reasoning capabilities and supported UI control levels.
+ * @param {string} modelId
+ * @param {string[] | null} [supportedParameters=null]
+ * @returns {{ supportsThinking: boolean, thinkingControl: 'none' | 'levels', supportedThinkingLevels: string[], thinkingNote: string }}
+ */
+function getModelThinkingCapabilities(modelId, supportedParameters = null) {
+  const cleanId = typeof modelId === 'string' ? modelId.trim() : '';
+  const lowerId = cleanId.toLowerCase();
+
+  if (/^gemini-/i.test(cleanId)) {
+    if (/^gemini-3/i.test(cleanId)) {
+      return {
+        supportsThinking: true,
+        thinkingControl: 'levels',
+        supportedThinkingLevels: ['auto', 'off', 'low', 'medium', 'high'],
+        thinkingNote: 'Supports thinkingLevel (MINIMAL/LOW/MEDIUM/HIGH)',
+      };
+    }
+    if (/^gemini-2\.5-pro/i.test(cleanId)) {
+      return {
+        supportsThinking: true,
+        thinkingControl: 'levels',
+        supportedThinkingLevels: ['auto', 'low', 'medium', 'high'],
+        thinkingNote: 'Supports thinkingBudget (minimum active budget on Pro)',
+      };
+    }
+    if (/^gemini-2\.5/i.test(cleanId) || /thinking/i.test(cleanId)) {
+      return {
+        supportsThinking: true,
+        thinkingControl: 'levels',
+        supportedThinkingLevels: ['auto', 'off', 'low', 'medium', 'high'],
+        thinkingNote: 'Supports thinkingBudget including 0 (Off)',
+      };
+    }
+    return {
+      supportsThinking: false,
+      thinkingControl: 'none',
+      supportedThinkingLevels: [],
+      thinkingNote: 'Standard model without configurable thinking',
+    };
+  }
+
+  if (Array.isArray(supportedParameters)) {
+    const supportsReasoning =
+      supportedParameters.includes('reasoning') ||
+      supportedParameters.includes('include_reasoning');
+    if (supportsReasoning) {
+      return {
+        supportsThinking: true,
+        thinkingControl: 'levels',
+        supportedThinkingLevels: ['auto', 'off', 'low', 'medium', 'high'],
+        thinkingNote: 'Supports OpenRouter reasoning effort levels',
+      };
+    }
+    return {
+      supportsThinking: false,
+      thinkingControl: 'none',
+      supportedThinkingLevels: [],
+      thinkingNote: 'Standard model without configurable reasoning',
+    };
+  }
+
+  if (lowerId === 'liquid/lfm-3-1.7b:free') {
+    return {
+      supportsThinking: false,
+      thinkingControl: 'none',
+      supportedThinkingLevels: [],
+      thinkingNote: 'Standard model without configurable reasoning',
+    };
+  }
+
+  if (lowerId === 'openrouter/free' || OPENROUTER_REASONING_MODEL_RE.test(lowerId)) {
+    return {
+      supportsThinking: true,
+      thinkingControl: 'levels',
+      supportedThinkingLevels: ['auto', 'off', 'low', 'medium', 'high'],
+      thinkingNote: 'Supports OpenRouter reasoning effort levels',
+    };
+  }
+
+  return {
+    supportsThinking: false,
+    thinkingControl: 'none',
+    supportedThinkingLevels: [],
+    thinkingNote: 'Standard model without configurable reasoning',
+  };
+}
+
+/**
+ * Build Gemini generationConfig.thinkingConfig for a target model and level.
+ * @param {string} model
+ * @param {unknown} level
+ * @returns {object | undefined}
+ */
+function buildGeminiThinkingConfig(model, level) {
+  const normalized = normalizeThinkingLevel(level);
+  if (normalized === 'auto' || typeof model !== 'string') return undefined;
+  const cleanModel = model.trim();
+  if (/^gemini-3/i.test(cleanModel)) {
+    return { ...GEMINI_3_THINKING_MAP[normalized] };
+  }
+  if (/^gemini-2\.5-pro/i.test(cleanModel) && normalized === 'off') {
+    return { thinkingBudget: 128, includeThoughts: false };
+  }
+  if (/^gemini-2\.5/i.test(cleanModel) || /thinking/i.test(cleanModel)) {
+    return { ...GEMINI_25_THINKING_MAP[normalized] };
+  }
+  return undefined;
+}
+
+/**
+ * Build OpenRouter reasoning payload for a thinking level.
+ * @param {unknown} level
+ * @returns {object | undefined}
+ */
+function buildOpenRouterReasoning(level) {
+  const normalized = normalizeThinkingLevel(level);
+  if (normalized === 'auto') return undefined;
+  return { ...OPENROUTER_REASONING_MAP[normalized] };
+}
+
+const RAW_CURATED_FREE_OPENROUTER_MODELS = [
   {
     id: 'openrouter/free',
     name: '🚀 Free Models Auto-Router (Best Available Free Model)',
@@ -190,6 +349,11 @@ const CURATED_FREE_OPENROUTER_MODELS = [
   },
 ];
 
+const CURATED_FREE_OPENROUTER_MODELS = RAW_CURATED_FREE_OPENROUTER_MODELS.map((m) => ({
+  ...m,
+  ...getModelThinkingCapabilities(m.id),
+}));
+
 let cachedOpenRouterModels = [...CURATED_FREE_OPENROUTER_MODELS];
 let lastOpenRouterFetchTime = 0;
 
@@ -240,6 +404,8 @@ async function fetchOpenRouterModels(apiKey, force = false) {
 
     for (const m of freeRaw) {
       const existing = modelMap.get(m.id);
+      const supportedParams = Array.isArray(m.supported_parameters) ? m.supported_parameters : null;
+      const caps = getModelThinkingCapabilities(m.id, supportedParams);
       modelMap.set(m.id, {
         id: m.id,
         name: existing ? existing.name : (m.name || m.id),
@@ -247,6 +413,8 @@ async function fetchOpenRouterModels(apiKey, force = false) {
         isFree: true,
         contextLength: m.context_length || 128000,
         provider: 'openrouter',
+        ...(supportedParams ? { supportedParameters: supportedParams } : {}),
+        ...caps,
       });
     }
 
@@ -1129,10 +1297,13 @@ async function callGeminiStream(
     ragResults = [],
     graphSummary = null,
     isPlanning = false,
+    thinkingLevel = 'auto',
   },
   onChunk,
   onThought
 ) {
+  const normalizedThinking = normalizeThinkingLevel(thinkingLevel);
+  const isThinkingOff = normalizedThinking === 'off';
   const { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded } =
     buildPrompt({
       userMessage,
@@ -1182,18 +1353,36 @@ async function callGeminiStream(
     try {
       console.log(`Starting Gemini stream with model: ${model}...`);
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
+      const thinkingConfig = buildGeminiThinkingConfig(model, normalizedThinking);
 
-      const res = await fetch(geminiUrl, {
-        method: 'POST',
-        signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': effectiveKey,
-        },
-        body: JSON.stringify({
-          contents: [{ parts }],
-        }),
-      });
+      const doGeminiFetch = (includeThinking) => {
+        const bodyObj = { contents: [{ parts }] };
+        if (includeThinking && thinkingConfig) {
+          bodyObj.generationConfig = { thinkingConfig };
+        }
+        return fetch(geminiUrl, {
+          method: 'POST',
+          signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': effectiveKey,
+          },
+          body: JSON.stringify(bodyObj),
+        });
+      };
+
+      let res = await doGeminiFetch(Boolean(thinkingConfig));
+      if (res.status === 400 && thinkingConfig) {
+        const firstErrText = await res.text();
+        if (/thinkingConfig|thinkingBudget|thinkingLevel/i.test(firstErrText)) {
+          console.warn(`Model ${model} rejected thinkingConfig (400). Retrying without thinkingConfig...`);
+          res = await doGeminiFetch(false);
+        } else {
+          const error = new Error(`Gemini API error 400: ${firstErrText}`);
+          error.status = 400;
+          throw error;
+        }
+      }
 
       if (res.status === 429) {
         const err = new Error('Gemini API rate limit / quota has been exceeded (429).');
@@ -1250,9 +1439,11 @@ async function callGeminiStream(
               const parts = json.candidates?.[0]?.content?.parts || [];
               for (const part of parts) {
                 if (part.thought) {
-                  // Stream genuine model thinking chunk if present
-                  accumulatedThought += part.text || '';
-                  if (onThought) onThought(part.text);
+                  // Stream genuine model thinking chunk unless explicitly turned off
+                  if (!isThinkingOff) {
+                    accumulatedThought += part.text || '';
+                    if (onThought) onThought(part.text);
+                  }
                 } else if (part.text) {
                   accumulatedText += part.text;
 
@@ -1352,12 +1543,13 @@ async function callGeminiStream(
         1,
         Math.round(((parsed.answer?.length || 0) + (parsed.updatedSummary?.length || 0)) / 3.6)
       );
-      const thinkingTokens = accumulatedThought ? Math.max(1, Math.round(accumulatedThought.length / 3.6)) : 0;
+      const thinkingTokens =
+        !isThinkingOff && accumulatedThought ? Math.max(1, Math.round(accumulatedThought.length / 3.6)) : 0;
       const totalTokens = promptTokens + completionTokens + thinkingTokens;
 
       return {
         ...parsed,
-        thought: accumulatedThought.trim() || undefined,
+        thought: isThinkingOff ? undefined : accumulatedThought.trim() || undefined,
         usage: {
           promptTokens,
           completionTokens,
@@ -1397,6 +1589,7 @@ async function callOpenRouterStream(
     ragResults = [],
     graphSummary = null,
     isPlanning = false,
+    thinkingLevel = 'auto',
   },
   onChunk,
   onThought
@@ -1406,9 +1599,21 @@ async function callOpenRouterStream(
     throw new Error('OpenRouter API Key is missing. Please provide Open_Router_ApiKey in .env.local or settings.');
   }
 
+  const normalizedThinking = normalizeThinkingLevel(thinkingLevel);
+  const isThinkingOff = normalizedThinking === 'off';
+
   const modelToUse = requestedModel && (requestedModel.includes('/') || requestedModel.includes(':free'))
     ? requestedModel
     : 'openrouter/free';
+
+  const cachedEntry = cachedOpenRouterModels.find((m) => m.id === modelToUse);
+  const modelCaps = getModelThinkingCapabilities(
+    modelToUse,
+    cachedEntry?.supportedParameters ?? null
+  );
+  const reasoningConfig = modelCaps.supportsThinking
+    ? buildOpenRouterReasoning(normalizedThinking)
+    : undefined;
 
   const { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded } =
     buildPrompt({
@@ -1461,21 +1666,45 @@ async function callOpenRouterStream(
     },
   ];
 
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    signal,
-    headers: {
-      Authorization: `Bearer ${effectiveKey}`,
-      'HTTP-Referer': 'http://localhost:3000',
-      'X-Title': 'Proof Point Research Hub',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
+  const doOpenRouterFetch = (includeReasoning) => {
+    const payload = {
       model: modelToUse,
       messages,
       stream: true,
-    }),
-  });
+    };
+    if (includeReasoning && reasoningConfig) {
+      payload.reasoning = reasoningConfig;
+    }
+    return fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal,
+      headers: {
+        Authorization: `Bearer ${effectiveKey}`,
+        'HTTP-Referer': 'http://localhost:3000',
+        'X-Title': 'Proof Point Research Hub',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  };
+
+  let res = await doOpenRouterFetch(Boolean(reasoningConfig));
+  if (res.status === 400 && reasoningConfig) {
+    const firstErrText = await res.text();
+    let parsedErr;
+    try {
+      parsedErr = JSON.parse(firstErrText);
+    } catch {}
+    const msg = parsedErr?.error?.message || firstErrText;
+    if (/reasoning/i.test(msg)) {
+      console.warn(`OpenRouter model ${modelToUse} rejected reasoning (400). Retrying without reasoning...`);
+      res = await doOpenRouterFetch(false);
+    } else {
+      const err = new Error(`OpenRouter error (400): ${msg}`);
+      err.status = 400;
+      throw err;
+    }
+  }
 
   if (!res.ok) {
     const errText = await res.text();
@@ -1532,7 +1761,7 @@ async function callOpenRouterStream(
 
         // Reasoning / Thought chunk (e.g. DeepSeek-R1 or Nemotron reasoning)
         const thoughtChunk = delta.reasoning || delta.reasoning_content || '';
-        if (thoughtChunk) {
+        if (thoughtChunk && !isThinkingOff) {
           accumulatedThought += thoughtChunk;
           if (onThought) onThought(thoughtChunk);
         }
@@ -1636,13 +1865,14 @@ async function callOpenRouterStream(
     1,
     Math.round(((parsed.answer?.length || 0) + (parsed.updatedSummary?.length || 0)) / 3.6)
   );
-  const thinkingTokens = accumulatedThought ? Math.max(1, Math.round(accumulatedThought.length / 3.6)) : 0;
+  const thinkingTokens =
+    !isThinkingOff && accumulatedThought ? Math.max(1, Math.round(accumulatedThought.length / 3.6)) : 0;
   const totalTokens = promptTokens + completionTokens + thinkingTokens;
 
   return {
     ...parsed,
     modelUsed: modelToUse,
-    thought: accumulatedThought.trim() || undefined,
+    thought: isThinkingOff ? undefined : accumulatedThought.trim() || undefined,
     usage: {
       promptTokens,
       completionTokens,
@@ -1924,6 +2154,7 @@ async function handleRequest(req, res) {
       provider: 'gemini',
       isFree: false,
       description: `Google Gemini official model (${id})`,
+      ...getModelThinkingCapabilities(id),
     }));
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1972,7 +2203,9 @@ async function handleRequest(req, res) {
           userPreferences,
           ragPapers,
           mode,
+          thinkingLevel: rawThinkingLevel,
         } = parsedBody;
+        const thinkingLevel = normalizeThinkingLevel(rawThinkingLevel);
         if (!userMessage && (!attachments || attachments.length === 0)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'userMessage or attachments is required' }));
@@ -2132,6 +2365,7 @@ async function handleRequest(req, res) {
           ragResults,
           graphSummary: ragGraphSummary,
           isPlanning: planningRequested,
+          thinkingLevel,
         };
 
         // Determine provider (OpenRouter or Google Gemini)
@@ -2352,4 +2586,13 @@ if (!isVercel && process.env.NODE_ENV !== 'test' && isMainModule) {
 }
 
 export default handleRequest;
-export { handleRequest, buildFinalClaims, buildPrompt, searchOpenAlex };
+export {
+  handleRequest,
+  buildFinalClaims,
+  buildPrompt,
+  searchOpenAlex,
+  normalizeThinkingLevel,
+  buildGeminiThinkingConfig,
+  buildOpenRouterReasoning,
+  getModelThinkingCapabilities,
+};

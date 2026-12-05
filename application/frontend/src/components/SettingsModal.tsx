@@ -25,7 +25,11 @@ import {
   BookOutlined,
 } from '@ant-design/icons';
 import type { AppSettings, AIModelInfo, UserPreferences } from '../types';
-import { checkBackendHealth, getAvailableModels } from '../services/api';
+import {
+  checkBackendHealth,
+  getAvailableModels,
+  getModelThinkingCapabilities,
+} from '../services/api';
 import { DEFAULT_USER_PREFERENCES } from '../services/ragStorage';
 
 interface SettingsModalProps {
@@ -70,6 +74,52 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
   const mergedPrefs: UserPreferences = {
     ...DEFAULT_USER_PREFERENCES,
     ...(userPreferences || {}),
+  };
+
+  const allKnownModels = [...openRouterModels, ...geminiModels];
+
+  const renderModelOption = (m: { id: string; name?: string }) => {
+    const caps = getModelThinkingCapabilities(m.id, allKnownModels);
+    const displayName = m.name || m.id;
+    return (
+      <Select.Option key={m.id} value={m.id} label={displayName}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 8,
+            width: '100%',
+          }}
+        >
+          <span
+            style={{
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              flex: 1,
+            }}
+          >
+            {displayName}
+          </span>
+          <Tag
+            style={{
+              margin: 0,
+              fontSize: 10.5,
+              borderRadius: 9999,
+              flexShrink: 0,
+              background: caps.supportsThinking ? '#E8F5E9' : '#F3F4F6',
+              color: caps.supportsThinking ? '#1B5E20' : '#4B5563',
+              border: caps.supportsThinking ? '1px solid #A5D6A7' : '1px solid #D1D5DB',
+            }}
+          >
+            {caps.supportsThinking
+              ? (isArabic ? '🧠 يدعم التفكير' : '🧠 Reasoning')
+              : (isArabic ? '⚡ سريع / بدون تفكير' : '⚡ Fast / No Think')}
+          </Tag>
+        </div>
+      </Select.Option>
+    );
   };
 
   useEffect(() => {
@@ -275,6 +325,7 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
             placeholder={isArabic ? 'اختر موديل OpenRouter' : 'Select OpenRouter model'}
             loading={fetchingModels}
             showSearch
+            optionLabelProp="label"
             filterOption={(input, option) =>
               ((option?.label as string) || '').toLowerCase().includes(input.toLowerCase()) ||
               ((option?.value as string) || '').toLowerCase().includes(input.toLowerCase())
@@ -323,11 +374,7 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
                   { id: 'recursive/flint-v1.0:free', name: 'Recursive Flint v1.0 (Free)' },
                   { id: 'google/gemma-4-31b-it:free', name: 'Google Gemma 4 31B (Free)' },
                 ]
-            ).map((m) => (
-              <Select.Option key={m.id} value={m.id}>
-                {m.name || m.id}
-              </Select.Option>
-            ))}
+            ).map(renderModelOption)}
           </Select>
         </Form.Item>
       )}
@@ -343,7 +390,10 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
               : 'Select Google Gemini model version (Flash, Lite, Pro, 2.5, etc.)'
           }
         >
-          <Select placeholder={isArabic ? 'اختر موديل Gemini' : 'Select Gemini model'}>
+          <Select
+            placeholder={isArabic ? 'اختر موديل Gemini' : 'Select Gemini model'}
+            optionLabelProp="label"
+          >
             {(geminiModels.length > 0
               ? geminiModels
               : [
@@ -359,11 +409,7 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
                   { id: 'gemini-3.7-flash', name: '🚀 Gemini 3.7 Flash (Experimental Reasoning)' },
                   { id: 'gemini-3.5-flash', name: '🚀 Gemini 3.5 Flash (Experimental Preview)' },
                 ]
-            ).map((m) => (
-              <Select.Option key={m.id} value={m.id}>
-                {m.name || m.id}
-              </Select.Option>
-            ))}
+            ).map(renderModelOption)}
           </Select>
         </Form.Item>
       )}

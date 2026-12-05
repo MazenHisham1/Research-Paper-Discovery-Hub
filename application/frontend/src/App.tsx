@@ -12,7 +12,9 @@ import {
   message,
   Popconfirm,
   Image,
+  Dropdown,
 } from 'antd';
+import type { MenuProps } from 'antd';
 import {
   Bubble,
   Sender,
@@ -47,21 +49,27 @@ import {
   FileOutlined,
   DownloadOutlined,
   DownOutlined,
+  BulbOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import type {
+  AIModelInfo,
   ChatMessage,
   Conversation,
   AppSettings,
   RagMode,
   RagPaper,
+  ThinkingLevel,
   UserPreferences,
 } from './types';
 import {
   askQuestionStream,
   checkBackendHealth,
+  getAvailableModels,
+  getModelThinkingCapabilities,
   indexRagPaper,
   RateLimitError,
 } from './services/api';
@@ -94,6 +102,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   selectedModel: 'openrouter/free',
   customApiKey: '',
   openRouterApiKey: '',
+  thinkingLevel: 'auto',
 };
 
 export interface RecommendationItem {
@@ -253,6 +262,25 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [librarianModalOpen, setLibrarianModalOpen] = useState(false);
   const [isBackendHealthy, setIsBackendHealthy] = useState<boolean | null>(null);
+  const [availableModels, setAvailableModels] = useState<AIModelInfo[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getAvailableModels(settings.backendUrl, false)
+      .then((res) => {
+        if (cancelled || !res) return;
+        setAvailableModels([
+          ...(res.openRouterModels || []),
+          ...(res.geminiModels || []),
+        ]);
+      })
+      .catch(() => {
+        // ignore background model capability fetch errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.backendUrl]);
 
   // Guest-isolated session, research preferences & silent background library state
   const [guestSessionId] = useState<string>(() => getOrCreateGuestSessionId());
@@ -532,6 +560,160 @@ export const App: React.FC = () => {
     return [...personalized, ...RECOMMENDATIONS].slice(0, 4);
   }, [userPreferences.favoriteTopics, userPreferences.preferredKeywords]);
 
+  const activeModelId =
+    settings.provider === 'gemini'
+      ? settings.geminiModel || 'gemini-2.5-flash'
+      : settings.openRouterModel || settings.selectedModel || 'openrouter/free';
+
+  const activeModelCaps = useMemo(
+    () => getModelThinkingCapabilities(activeModelId, availableModels),
+    [activeModelId, availableModels]
+  );
+
+  const effectiveThinkingLevel: ThinkingLevel | undefined = useMemo(() => {
+    if (!activeModelCaps.supportsThinking) return undefined;
+    const preferred = settings.thinkingLevel || 'auto';
+    return activeModelCaps.supportedThinkingLevels.includes(preferred)
+      ? preferred
+      : 'auto';
+  }, [activeModelCaps, settings.thinkingLevel]);
+
+  const thinkingTriggerLabel = useMemo(() => {
+    if (!activeModelCaps.supportsThinking) {
+      return isArabic ? 'بدون تفكير' : 'No Think';
+    }
+    const labels: Record<ThinkingLevel, { en: string; ar: string }> = {
+      auto: { en: 'Auto', ar: 'تلقائي' },
+      off: { en: 'Fast', ar: 'سريع' },
+      low: { en: 'Low', ar: 'منخفض' },
+      medium: { en: 'Med', ar: 'متوسط' },
+      high: { en: 'High', ar: 'عميق' },
+    };
+    const entry = labels[effectiveThinkingLevel || 'auto'] || labels.auto;
+    return isArabic ? entry.ar : entry.en;
+  }, [activeModelCaps.supportsThinking, effectiveThinkingLevel, isArabic]);
+
+  const thinkingMenuItems: MenuProps['items'] = useMemo(() => {
+    const options: Array<{
+      key: ThinkingLevel;
+      titleEn: string;
+      titleAr: string;
+      descEn: string;
+      descAr: string;
+      icon: React.ReactNode;
+    }> = [
+      {
+        key: 'auto',
+        titleEn: 'Auto',
+        titleAr: 'تلقائي',
+        descEn: 'Model default reasoning',
+        descAr: 'الوضع الافتراضي للموديل',
+        icon: <BulbOutlined style={{ color: '#3C5245' }} />,
+      },
+      {
+        key: 'off',
+        titleEn: 'Off (Fast)',
+        titleAr: 'إيقاف التفكير (سريع)',
+        descEn: 'Disable reasoning for fastest reply',
+        descAr: 'تعطيل التفكير للحصول على أسرع إجابة',
+        icon: <ThunderboltOutlined style={{ color: '#D97706' }} />,
+      },
+      {
+        key: 'low',
+        titleEn: 'Low',
+        titleAr: 'تفكير منخفض',
+        descEn: 'Light reasoning',
+        descAr: 'تفكير سريع وخفيف',
+        icon: <BulbOutlined style={{ color: '#526D5C' }} />,
+      },
+      {
+        key: 'medium',
+        titleEn: 'Medium',
+        titleAr: 'تفكير متوسط',
+        descEn: 'Balanced reasoning',
+        descAr: 'توازن بين السرعة والعمق',
+        icon: <BulbOutlined style={{ color: '#2E7D32' }} />,
+      },
+      {
+        key: 'high',
+        titleEn: 'High',
+        titleAr: 'تفكير عميق',
+        descEn: 'Deep multi-step reasoning',
+        descAr: 'تحليل واستنتاج عميق',
+        icon: <BulbOutlined style={{ color: '#1B5E20' }} />,
+      },
+    ];
+
+    const levelItems: NonNullable<MenuProps['items']> = options.map((opt) => {
+      const isSupported =
+        activeModelCaps.supportsThinking &&
+        activeModelCaps.supportedThinkingLevels.includes(opt.key);
+      const unsupportedNote =
+        opt.key === 'off' && activeModelCaps.supportsThinking
+          ? isArabic
+            ? 'غير متاح لهذا الموديل'
+            : 'Not supported on Pro'
+          : isArabic
+            ? 'غير مدعوم لهذا الموديل'
+            : 'Not supported on this model';
+
+      return {
+        key: opt.key,
+        icon: opt.icon,
+        disabled: !isSupported,
+        label: (
+          <div
+            dir={isArabic ? 'rtl' : 'ltr'}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              lineHeight: 1.3,
+              padding: '2px 0',
+              opacity: isSupported ? 1 : 0.6,
+            }}
+          >
+            <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+              {isArabic ? opt.titleAr : opt.titleEn}
+            </span>
+            <span style={{ fontSize: 11, opacity: 0.75 }}>
+              {isSupported ? (isArabic ? opt.descAr : opt.descEn) : unsupportedNote}
+            </span>
+          </div>
+        ),
+      };
+    });
+
+    if (!activeModelCaps.supportsThinking) {
+      return [
+        {
+          key: 'unsupported-notice',
+          disabled: true,
+          label: (
+            <div
+              dir={isArabic ? 'rtl' : 'ltr'}
+              style={{
+                fontSize: 11.5,
+                fontWeight: 600,
+                color: '#6B7280',
+                maxWidth: 230,
+                whiteSpace: 'normal',
+                lineHeight: 1.35,
+              }}
+            >
+              {isArabic
+                ? 'هذا الموديل لا يدعم مستويات التفكير'
+                : "This model doesn't support thinking levels"}
+            </div>
+          ),
+        },
+        { type: 'divider' },
+        ...levelItems,
+      ];
+    }
+
+    return levelItems;
+  }, [activeModelCaps, isArabic]);
+
   // Create new chat
   const handleNewChat = () => {
     isAutoScrollAttachedRef.current = true;
@@ -763,6 +945,7 @@ export const App: React.FC = () => {
           userPreferences,
           ragPapers: ragPapersRef.current,
           mode,
+          thinkingLevel: effectiveThinkingLevel,
         }
       );
 
@@ -1974,6 +2157,75 @@ export const App: React.FC = () => {
                           />
                         </Space>
                       }
+                      suffix={(oriNode) => (
+                        <Space size={6} align="center">
+                          <Tooltip
+                            title={
+                              !activeModelCaps.supportsThinking
+                                ? isArabic
+                                  ? 'هذا الموديل لا يدعم مستويات التفكير'
+                                  : "This model doesn't support thinking levels"
+                                : isArabic
+                                  ? 'مستوى التفكير والاستنتاج'
+                                  : 'Thinking / Reasoning Level'
+                            }
+                          >
+                            <Dropdown
+                              menu={{
+                                items: thinkingMenuItems,
+                                onClick: ({ key }) => {
+                                  if (!activeModelCaps.supportsThinking) return;
+                                  if (
+                                    key === 'auto' ||
+                                    key === 'off' ||
+                                    key === 'low' ||
+                                    key === 'medium' ||
+                                    key === 'high'
+                                  ) {
+                                    setSettings((prev) => ({
+                                      ...prev,
+                                      thinkingLevel: key,
+                                    }));
+                                  }
+                                },
+                                selectedKeys: effectiveThinkingLevel
+                                  ? [effectiveThinkingLevel]
+                                  : [],
+                              }}
+                              trigger={['click']}
+                              placement={isRtl ? 'topLeft' : 'topRight'}
+                              disabled={loading}
+                            >
+                              <Button
+                                type="text"
+                                className={`thinking-level-trigger ${
+                                  !activeModelCaps.supportsThinking
+                                    ? 'thinking-level-trigger--unsupported'
+                                    : ''
+                                }`}
+                                disabled={loading}
+                                aria-label={
+                                  isArabic
+                                    ? `مستوى التفكير: ${thinkingTriggerLabel}`
+                                    : `Thinking level: ${thinkingTriggerLabel}`
+                                }
+                              >
+                                {!activeModelCaps.supportsThinking ||
+                                effectiveThinkingLevel === 'off' ? (
+                                  <ThunderboltOutlined style={{ fontSize: 13 }} />
+                                ) : (
+                                  <BulbOutlined style={{ fontSize: 13 }} />
+                                )}
+                                <span className="thinking-level-label">
+                                  {thinkingTriggerLabel}
+                                </span>
+                                <DownOutlined style={{ fontSize: 10, opacity: 0.75 }} />
+                              </Button>
+                            </Dropdown>
+                          </Tooltip>
+                          {oriNode}
+                        </Space>
+                      )}
                       placeholder={
                         isArabic
                           ? isMobile

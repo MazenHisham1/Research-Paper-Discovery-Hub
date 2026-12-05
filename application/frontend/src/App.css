@@ -1369,6 +1369,69 @@
   background: rgba(255, 255, 255, 0.12) !important;
 }
 
+/* Thinking / Reasoning Level Pill Trigger next to Send button */
+.glass-composer-capsule .ant-sender .thinking-level-trigger {
+  height: 30px !important;
+  min-width: auto !important;
+  padding: 0 10px !important;
+  border-radius: 9999px !important;
+  background: rgba(82, 109, 92, 0.1) !important;
+  border: 1px solid rgba(82, 109, 92, 0.25) !important;
+  color: var(--sage-900, #1f3227) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  line-height: 1 !important;
+  box-shadow: 0 1px 4px rgba(20, 35, 25, 0.06) !important;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease !important;
+  cursor: pointer !important;
+}
+
+.glass-composer-capsule .ant-sender .thinking-level-trigger:hover:not(:disabled) {
+  background: rgba(82, 109, 92, 0.18) !important;
+  border-color: rgba(60, 82, 69, 0.42) !important;
+  color: var(--sage-950, #142019) !important;
+}
+
+.glass-composer-capsule .ant-sender .thinking-level-trigger:active:not(:disabled) {
+  background: rgba(82, 109, 92, 0.24) !important;
+}
+
+.glass-composer-capsule .ant-sender .thinking-level-trigger:focus-visible {
+  outline: 2px solid var(--sage-700, #526d5c) !important;
+  outline-offset: 2px !important;
+}
+
+.glass-composer-capsule .ant-sender .thinking-level-trigger:disabled {
+  opacity: 0.55 !important;
+  cursor: not-allowed !important;
+}
+
+.glass-composer-capsule .ant-sender .thinking-level-trigger.thinking-level-trigger--unsupported {
+  background: rgba(107, 114, 128, 0.1) !important;
+  border-color: rgba(107, 114, 128, 0.25) !important;
+  color: #4b5563 !important;
+}
+
+.dark-theme .glass-composer-capsule .ant-sender .thinking-level-trigger.thinking-level-trigger--unsupported {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: rgba(228, 237, 230, 0.65) !important;
+}
+
+.dark-theme .glass-composer-capsule .ant-sender .thinking-level-trigger {
+  background: rgba(255, 255, 255, 0.1) !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+  color: #e4ede6 !important;
+}
+
+.dark-theme .glass-composer-capsule .ant-sender .thinking-level-trigger:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18) !important;
+  border-color: rgba(255, 255, 255, 0.35) !important;
+}
+
 /* Disclaimer beneath composer */
 .chat-disclaimer {
   font-size: 11.5px;
@@ -1754,6 +1817,13 @@
   .composer-icon-btn {
     width: 28px !important;
     height: 28px !important;
+  }
+
+  .glass-composer-capsule .ant-sender .thinking-level-trigger {
+    height: 28px !important;
+    padding: 0 8px !important;
+    font-size: 11px !important;
+    gap: 4px !important;
   }
 
   .chat-disclaimer {

@@ -1,19 +1,135 @@
 import type {
+  AIModelInfo,
   ChatResponse,
   ClaimResponse,
   EvidenceResponse,
   ModelsResponse,
   RagMode,
   RagPaper,
+  ThinkingControlType,
+  ThinkingLevel,
   TokenUsage,
   UserPreferences,
 } from '../types';
+
+export interface ModelThinkingCapabilities {
+  supportsThinking: boolean;
+  thinkingControl: ThinkingControlType;
+  supportedThinkingLevels: ThinkingLevel[];
+  thinkingNote?: string;
+}
+
+const ALL_THINKING_LEVELS: ThinkingLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
+const NO_OFF_THINKING_LEVELS: ThinkingLevel[] = ['auto', 'low', 'medium', 'high'];
+
+export function getModelThinkingCapabilities(
+  modelId?: string,
+  availableModels?: AIModelInfo[]
+): ModelThinkingCapabilities {
+  const normalizedId = (modelId || '').trim().toLowerCase();
+
+  if (normalizedId && availableModels && availableModels.length > 0) {
+    const matched = availableModels.find(
+      (m) => m.id.trim().toLowerCase() === normalizedId
+    );
+    if (matched && typeof matched.supportsThinking === 'boolean') {
+      if (!matched.supportsThinking || matched.thinkingControl === 'none') {
+        return {
+          supportsThinking: false,
+          thinkingControl: 'none',
+          supportedThinkingLevels: [],
+          thinkingNote: matched.thinkingNote,
+        };
+      }
+      const levels =
+        Array.isArray(matched.supportedThinkingLevels) &&
+        matched.supportedThinkingLevels.length > 0
+          ? matched.supportedThinkingLevels
+          : normalizedId.includes('gemini-2.5-pro')
+            ? NO_OFF_THINKING_LEVELS
+            : ALL_THINKING_LEVELS;
+      return {
+        supportsThinking: true,
+        thinkingControl: matched.thinkingControl || 'levels',
+        supportedThinkingLevels: levels,
+        thinkingNote: matched.thinkingNote,
+      };
+    }
+  }
+
+  if (!normalizedId) {
+    return {
+      supportsThinking: false,
+      thinkingControl: 'none',
+      supportedThinkingLevels: [],
+    };
+  }
+
+  if (
+    normalizedId.includes('gemini-2.0') ||
+    normalizedId.includes('gemini-1.5') ||
+    normalizedId.includes('liquid/lfm-3-1.7b:free')
+  ) {
+    return {
+      supportsThinking: false,
+      thinkingControl: 'none',
+      supportedThinkingLevels: [],
+      thinkingNote: 'Fast response model without reasoning level controls.',
+    };
+  }
+
+  if (normalizedId.includes('gemini-2.5-pro')) {
+    return {
+      supportsThinking: true,
+      thinkingControl: 'levels',
+      supportedThinkingLevels: NO_OFF_THINKING_LEVELS,
+      thinkingNote: 'Gemini 2.5 Pro does not support disabling thinking.',
+    };
+  }
+
+  const reasoningSubstrings = [
+    'gemini-3',
+    'gemini-2.5-flash',
+    'thinking',
+    'openrouter/free',
+    'nemotron',
+    'gemma-4',
+    'ernie-5',
+    'ling-3',
+    'particle-1',
+    'flint',
+    'deepseek-r1',
+    'qwq',
+    'qwen3',
+    'claude-3.7',
+    'claude-4',
+    'reasoning',
+  ];
+
+  if (
+    reasoningSubstrings.some((pattern) => normalizedId.includes(pattern)) ||
+    /(?:^|[/:_-])o[134](?:$|[/:_-])/.test(normalizedId)
+  ) {
+    return {
+      supportsThinking: true,
+      thinkingControl: 'levels',
+      supportedThinkingLevels: ALL_THINKING_LEVELS,
+    };
+  }
+
+  return {
+    supportsThinking: false,
+    thinkingControl: 'none',
+    supportedThinkingLevels: [],
+  };
+}
 
 export interface AskQuestionOptions {
   guestSessionId?: string;
   userPreferences?: UserPreferences;
   ragPapers?: RagPaper[];
   mode?: RagMode;
+  thinkingLevel?: ThinkingLevel;
 }
 
 export interface RagIndexResult {
@@ -121,6 +237,14 @@ export async function askQuestionStream(
       );
     }
 
+    const modelCaps = getModelThinkingCapabilities(geminiModel);
+    const effectiveMockThinking: ThinkingLevel = modelCaps.supportsThinking
+      ? options?.thinkingLevel &&
+        modelCaps.supportedThinkingLevels.includes(options.thinkingLevel)
+        ? options.thinkingLevel
+        : 'auto'
+      : 'off';
+
     const duration = 1.8;
     const mock = generateMockResponse(
       userMessage,
@@ -128,7 +252,7 @@ export async function askQuestionStream(
       duration,
       chatSummary,
       recentHistory,
-      options
+      { ...options, thinkingLevel: effectiveMockThinking }
     );
 
     if (callbacks?.onPapersFound) {
@@ -136,10 +260,12 @@ export async function askQuestionStream(
     }
 
     // Simulate thinking progress
-    if (callbacks?.onThought && mock.thought) {
-      callbacks.onThought(mock.thought, mock.thought);
+    if (effectiveMockThinking !== 'off') {
+      if (callbacks?.onThought && mock.thought) {
+        callbacks.onThought(mock.thought, mock.thought);
+      }
+      await new Promise((r) => setTimeout(r, 350));
     }
-    await new Promise((r) => setTimeout(r, 350));
 
     // Simulate chunk streaming word by word
     if (callbacks?.onChunk) {
@@ -195,6 +321,7 @@ export async function askQuestionStream(
         userPreferences: options?.userPreferences,
         ragPapers: compactRagPapers(options?.ragPapers),
         mode: options?.mode,
+        thinkingLevel: options?.thinkingLevel,
       }),
       signal: controller.signal,
     });
@@ -330,6 +457,13 @@ export async function askQuestionStream(
     // Only fallback to mock if useMockMode is explicitly enabled by the user
     if (useMockMode) {
       console.warn('Backend unavailable and mock mode enabled, providing demo response:', err);
+      const modelCaps = getModelThinkingCapabilities(geminiModel);
+      const effectiveMockThinking: ThinkingLevel = modelCaps.supportsThinking
+        ? options?.thinkingLevel &&
+          modelCaps.supportedThinkingLevels.includes(options.thinkingLevel)
+          ? options.thinkingLevel
+          : 'auto'
+        : 'off';
       const duration = (Date.now() - startTime) / 1000;
       const mock = generateMockResponse(
         userMessage,
@@ -337,16 +471,18 @@ export async function askQuestionStream(
         duration,
         chatSummary,
         recentHistory,
-        options
+        { ...options, thinkingLevel: effectiveMockThinking }
       );
 
       if (callbacks?.onPapersFound) {
         callbacks.onPapersFound(mock.claims.reduce((acc, c) => acc + (c.evidence?.length || 0), 0));
       }
-      if (callbacks?.onThought && mock.thought) {
-        callbacks.onThought(mock.thought, mock.thought);
+      if (effectiveMockThinking !== 'off') {
+        if (callbacks?.onThought && mock.thought) {
+          callbacks.onThought(mock.thought, mock.thought);
+        }
+        await new Promise((r) => setTimeout(r, 300));
       }
-      await new Promise((r) => setTimeout(r, 300));
       if (callbacks?.onChunk) {
         const words = mock.answer.split(' ');
         let accumulated = '';
@@ -940,6 +1076,26 @@ ${goalLine}${prefLine}${ragLine}
   }
 
   // Token calculations
+  const thinkingLevel: ThinkingLevel = options?.thinkingLevel ?? 'auto';
+  let finalThought: string | undefined = thought;
+  if (thinkingLevel === 'off') {
+    finalThought = undefined;
+  } else if (
+    (thinkingLevel === 'low' || thinkingLevel === 'medium' || thinkingLevel === 'high') &&
+    finalThought
+  ) {
+    const levelNote = isArabic
+      ? `* **مستوى التفكير (${
+          thinkingLevel === 'low'
+            ? 'منخفض'
+            : thinkingLevel === 'medium'
+              ? 'متوسط'
+              : 'عميق'
+        })**: تم ضبط عمق التحليل وفق اختيار الباحث.`
+      : `* **Reasoning Level (${thinkingLevel.toUpperCase()})**: Calibrated reasoning depth per researcher selection.`;
+    finalThought = `${levelNote}\n${finalThought}`;
+  }
+
   const userTokens = Math.max(1, Math.round(query.length / 3.6));
   const systemPromptTokens = 230;
   const papersTokens = claims.length > 0 ? 650 + matchedRagPapers.length * 120 : 0;
@@ -951,7 +1107,14 @@ ${goalLine}${prefLine}${ragLine}
   const promptTokens =
     systemPromptTokens + papersTokens + historyTokens + summaryTokens + userTokens;
   const completionTokens = Math.max(1, Math.round(answer.length / 3.6));
-  const thinkingTokens = 92;
+  const thinkingTokensByLevel: Record<ThinkingLevel, number> = {
+    off: 0,
+    low: 48,
+    medium: 92,
+    high: 184,
+    auto: 92,
+  };
+  const thinkingTokens = thinkingTokensByLevel[thinkingLevel];
   const totalTokens = promptTokens + completionTokens + thinkingTokens;
 
   const usage: TokenUsage = {
@@ -970,8 +1133,8 @@ ${goalLine}${prefLine}${ragLine}
 
   return {
     answer,
-    thought,
-    thinkingDuration: duration,
+    thought: finalThought,
+    thinkingDuration: thinkingLevel === 'off' ? 0 : duration,
     updatedSummary,
     usage,
     claims,

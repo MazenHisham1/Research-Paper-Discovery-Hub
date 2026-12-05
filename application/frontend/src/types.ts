@@ -113,6 +113,8 @@ export interface Conversation {
   isStarred?: boolean;
 }
 
+export type ThinkingControlType = 'none' | 'levels';
+
 export interface AIModelInfo {
   id: string;
   name: string;
@@ -120,6 +122,10 @@ export interface AIModelInfo {
   isFree?: boolean;
   contextLength?: number;
   description?: string;
+  supportsThinking?: boolean;
+  thinkingControl?: ThinkingControlType;
+  supportedThinkingLevels?: ThinkingLevel[];
+  thinkingNote?: string;
 }
 
 export interface ModelsResponse {
@@ -130,6 +136,8 @@ export interface ModelsResponse {
   openRouterModels: AIModelInfo[];
   geminiModels: AIModelInfo[];
 }
+
+export type ThinkingLevel = 'auto' | 'off' | 'low' | 'medium' | 'high';
 
 export interface AppSettings {
   backendUrl: string;
@@ -144,4 +152,5 @@ export interface AppSettings {
   openRouterApiKey?: string;
   highContrastMode?: boolean;
   fontSize?: 'normal' | 'large' | 'x-large';
+  thinkingLevel?: ThinkingLevel;
 }
