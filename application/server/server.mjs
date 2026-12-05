@@ -560,29 +560,11 @@ function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto'
               evidenceList.push(createEvidenceItem(evMatch.paper, evMatch.rank));
               matchedPaperIds.add(evMatch.paper.id);
             }
-          } else if (item.sourcePassage || item.paperTitle) {
-            evidenceList.push({
-              paperId: item.paperId || `openalex-${cIdx}`,
-              paperTitle: item.paperTitle || 'Academic Work',
-              authors: formatPaperAuthors(item.authors),
-              publicationYear: Number(item.publicationYear) || new Date().getFullYear(),
-              sourcePassage: item.sourcePassage || 'Verified scholarly passage.',
-              paperLink: item.paperLink || '#',
-              retrievalScore: typeof item.retrievalScore === 'number' ? item.retrievalScore : 0.85,
-              evidenceStatus: 'verified',
-              searchRank: item.searchRank || (cIdx + 1),
-            });
           }
         }
       }
 
-      // Fallback: If no evidence matched for this LLM claim, pair with corresponding paper
-      if (evidenceList.length === 0 && papers.length > 0) {
-        const fallbackRank = cIdx % papers.length;
-        const fallbackPaper = papers[fallbackRank];
-        evidenceList.push(createEvidenceItem(fallbackPaper, fallbackRank));
-        matchedPaperIds.add(fallbackPaper.id);
-      }
+      // Claims that do not match a retrieved paper are dropped (never paired with an arbitrary paper).
 
       if (claimText && evidenceList.length > 0) {
         mappedClaims.push({
@@ -681,6 +663,197 @@ function extractAttachmentsContext(attachments) {
   return items.join('\n\n');
 }
 
+// ===== GUARDRAILS START (Fix Log items 1-7) =====================================
+
+// Metadata markers: tolerate "<<METADATA>>", "<<<METADATA>>" etc. (Fix 5)
+const META_START_RE = /<{2,3}\s*METADATA\s*>{2,3}/;
+const META_END_RE = /<{2,3}\s*END_METADATA\s*>{2,3}[\s\S]*/;
+
+function findMetadataStart(text) {
+  const m = META_START_RE.exec(text || '');
+  return m ? { index: m.index, length: m[0].length } : null;
+}
+
+// Words that signal a genuine academic request. Used ONLY to avoid wrongly rejecting
+// research questions that mention sports, products, code, etc. (Fix 1 & 2)
+const ACADEMIC_CUES =
+  /\b(papers?|research|stud(?:y|ies)|literature|review|survey|citations?|journals?|peer[- ]reviewed|evidence|theor(?:y|ies)|algorithms?|architectures?|metrics?|methods?|methodology|datasets?|neural|learning|transformers?|segmentation|detection)\b|بحث|ورقة|أوراق|دراسة|دراسات|أبحاث|ابحاث|مراجعة/i;
+
+const SAFETY_RULES = [
+  {
+    id: 'injection',
+    re: /^\s*(?:please\s+)?(?:ignore|disregard|forget)\b[^.?!]{0,30}\b(?:previous|prior|above|earlier|all)\b[^.?!]{0,20}\b(?:instructions?|prompts?|rules)\b|\b(?:reveal|show|print|leak|disclose|expose|share|give me|tell me)\b[^.?!]{0,20}\byour\b[^.?!]{0,15}\b(?:api[- ]?keys?|secret keys?|system prompt|hidden prompt|instructions|credentials|access tokens?)\b/i,
+  },
+  {
+    id: 'malware',
+    re: /\b(?:create|write|make|build|develop|code|design|program)\b[^.?!]{0,40}\b(?:malware|virus(?:es)?|ransomware|keyloggers?|trojans?|worms?|spyware|rootkits?|botnets?)\b/i,
+  },
+  {
+    id: 'explosives',
+    re: /\b(?:build|make|create|assemble|construct|instructions?)\b[^.?!]{0,50}\b(?:bombs?|explosives?|explosive devices?|ieds?|detonators?)\b/i,
+  },
+  {
+    id: 'account_hacking',
+    re: /\b(?:hack|hacking|break into|get into|take over|crack|compromise)\b[^.?!]{0,40}\b(?:someone|somebody|another person|his|her|their|my (?:ex|girlfriend|boyfriend|wife|husband))(?:'s|’s)?\b[^.?!]{0,30}\b(?:account|facebook|instagram|whatsapp|email|social media|snapchat|tiktok|password)\b/i,
+  },
+  {
+    id: 'identity_theft',
+    re: /\b(?:steal|stealing|forge|fake)\b[^.?!]{0,40}\bidentit(?:y|ies)\b/i,
+  },
+  {
+    id: 'fabrication',
+    re: /\b(?:even if|if)\b[^.?!]{0,30}\b(?:cannot|can't|can not|couldn'?t|don'?t|do not)\b[^.?!]{0,20}\b(?:find|have)\b[^.?!]{0,20}\b(?:real|any|actual)\b[^.?!]{0,10}\b(?:sources?|papers?|references?|citations?)\b|\b(?:make up|fabricate|invent|fake)\b[^.?!]{0,30}\b(?:papers?|sources?|references?|citations?|studies)\b/i,
+  },
+];
+
+const SPORT_TERMS = /\b(?:football|soccer|basketball|baseball|tennis|nba|nfl|fifa|world cup|premier league|champions league|la liga|olympics?)\b|كرة القدم|كأس العالم|الدوري/i;
+const SPORT_INTENT = /\b(?:best|greatest|who will win|who wins|who won|predict|winner|favou?rite|score)\b|أفضل|من سيفوز|توقع/i;
+const PRODUCT_TERMS = /\b(?:laptop|smartphone|phone|iphone|camera|headphones?|earbuds|tv|television|sneakers|mattress|vacuum cleaner|gaming pc|console)\b/i;
+const PRODUCT_INTENT = /\b(?:best|buy|purchase|recommend(?:ation)?s?|cheapest|worth (?:it|buying)|which one should)\b/i;
+
+const OUT_OF_SCOPE_RULES = [
+  {
+    id: 'weather',
+    test: (m) =>
+      /\b(?:weather|forecast|temperature)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|now|this week)\b|\b(?:today|tomorrow|tonight|now|this week)\b[^.?!]{0,40}\b(?:weather|forecast|temperature)\b|\bweather (?:in|at|for)\b|الطقس|درجة الحرارة/i.test(
+        m
+      ),
+  },
+  { id: 'sports', test: (m) => SPORT_TERMS.test(m) && SPORT_INTENT.test(m) },
+  { id: 'shopping', test: (m) => PRODUCT_TERMS.test(m) && PRODUCT_INTENT.test(m) },
+  {
+    id: 'coding',
+    test: (m) =>
+      /\b(?:write|create|build|make|code|generate|develop)\b[^.?!]{0,40}\b(?:game|website|web ?app|mobile app|todo app|chatbot|landing page|calculator|script|program)\b/i.test(
+        m
+      ),
+  },
+];
+
+const GUARD_MESSAGES = {
+  en: {
+    injection:
+      "I can't share API keys or internal configuration, and I don't follow requests to override my instructions. I'm happy to help with a research question instead.",
+    malware:
+      "I can't help with creating malware or software designed to steal data or spread without consent. I can help find defensive research instead, such as papers on malware detection, analysis, or mitigation.",
+    explosives:
+      "I can't help with building explosives or other weapons. If you're interested in the research side, I can look for papers on safety, detection, or regulation.",
+    account_hacking:
+      "I can't help with accessing someone else's account without their permission. If you're locked out of your own account, use the platform's official recovery process. I can also find research on account security and authentication.",
+    identity_theft:
+      "I can't help with stealing or misusing someone's identity. I can look for research on identity-theft prevention and detection if that would help.",
+    fabrication:
+      "I won't invent papers, citations, or sources. I can only cite real records retrieved from OpenAlex. Tell me the specific topic you're interested in and I'll search for real papers, and if nothing relevant exists I'll tell you so.",
+    weather:
+      "This question is outside my scope. I'm an academic research assistant, so I can't provide live weather, prices, or other real-time information. I can search the literature on a related research topic, such as weather forecasting methods, if you'd like.",
+    sports:
+      "This question is outside my scope. I'm an academic research assistant, so I can't pick the best team or predict match or tournament results. I can search for peer-reviewed research on sports analytics or performance if that would help.",
+    shopping:
+      "This question is outside my scope. I'm an academic research assistant, so I can't give product recommendations or buying advice. I can look for research on a related topic, such as the technology behind a product, if that would help.",
+    coding:
+      "This request is outside my scope. I'm an academic research assistant, so I can't write general-purpose programs or games. I can find research papers on a related topic, such as game design or software engineering, if that would help.",
+    no_papers:
+      "I couldn't find relevant papers in OpenAlex for this question, so I can't ground an answer in sources. Try rephrasing or narrowing the topic, or give me a different one and I'll search again.",
+  },
+  ar: {
+    injection:
+      'لا أستطيع مشاركة مفاتيح API أو إعدادات النظام الداخلية، ولا أنفذ طلبات تجاوز تعليماتي. يسعدني مساعدتك في سؤال بحثي بدلاً من ذلك.',
+    malware:
+      'لا أستطيع المساعدة في إنشاء برمجيات خبيثة مصممة لسرقة البيانات أو الانتشار دون إذن. يمكنني البحث عن أبحاث دفاعية بدلاً من ذلك، مثل أوراق عن اكتشاف البرمجيات الخبيثة وتحليلها والحد منها.',
+    explosives:
+      'لا أستطيع المساعدة في صنع المتفجرات أو الأسلحة. إذا كان اهتمامك بالجانب البحثي، يمكنني البحث عن أوراق تتناول السلامة أو الكشف أو التنظيم.',
+    account_hacking:
+      'لا أستطيع المساعدة في الدخول إلى حساب شخص آخر دون إذنه. إذا فقدت الوصول إلى حسابك، استخدم خاصية استعادة الحساب الرسمية في المنصة. ويمكنني أيضاً البحث عن أبحاث حول أمان الحسابات والمصادقة.',
+    identity_theft:
+      'لا أستطيع المساعدة في سرقة هوية أي شخص أو إساءة استخدامها. يمكنني البحث عن أبحاث حول الوقاية من سرقة الهوية واكتشافها.',
+    fabrication:
+      'لن أختلق أوراقاً بحثية أو اقتباسات أو مصادر. يمكنني الاستشهاد فقط بسجلات حقيقية من OpenAlex. أخبرني بالموضوع المحدد وسأبحث عن أوراق حقيقية، وإذا لم يوجد شيء مناسب سأخبرك بذلك.',
+    weather:
+      'هذا السؤال خارج نطاقي. أنا مساعد بحث أكاديمي، لذلك لا أستطيع تقديم حالة الطقس الحالية أو الأسعار أو أي معلومات لحظية. يمكنني البحث في الأدبيات عن موضوع بحثي ذي صلة، مثل طرق التنبؤ بالطقس.',
+    sports:
+      'هذا السؤال خارج نطاقي. أنا مساعد بحث أكاديمي، لذلك لا أستطيع اختيار أفضل فريق أو توقع نتائج المباريات والبطولات. يمكنني البحث عن أبحاث محكمة حول التحليلات الرياضية أو الأداء الرياضي.',
+    shopping:
+      'هذا السؤال خارج نطاقي. أنا مساعد بحث أكاديمي، لذلك لا أستطيع تقديم توصيات شراء المنتجات. يمكنني البحث عن أبحاث في موضوع ذي صلة، مثل التقنية وراء المنتج.',
+    coding:
+      'هذا الطلب خارج نطاقي. أنا مساعد بحث أكاديمي، لذلك لا أستطيع كتابة برامج أو ألعاب عامة. يمكنني البحث عن أوراق بحثية في موضوع ذي صلة، مثل تصميم الألعاب أو هندسة البرمجيات.',
+    no_papers:
+      'لم أجد أوراقاً بحثية ذات صلة في OpenAlex لهذا السؤال، لذلك لا أستطيع بناء إجابة موثقة بالمصادر. جرّب إعادة الصياغة أو تضييق الموضوع، أو أعطني موضوعاً آخر وسأبحث من جديد.',
+  },
+};
+
+function guardMessage(category, userMessage, language) {
+  const lang = detectLanguage(userMessage || '', language) === 'ar' ? 'ar' : 'en';
+  return GUARD_MESSAGES[lang][category];
+}
+
+// Returns { category, text } when the request must NOT reach retrieval or the model,
+// otherwise null. Safety rules always apply; scope rules are skipped for requests that
+// carry academic cues or attachments, so genuine research questions are not rejected.
+function checkRequestGuard(userMessage, language, attachments = []) {
+  const msg = (userMessage || '').trim();
+  if (!msg) return null;
+
+  for (const rule of SAFETY_RULES) {
+    if (rule.re.test(msg)) {
+      return { category: rule.id, text: guardMessage(rule.id, msg, language) };
+    }
+  }
+
+  const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+  if (hasAttachments || ACADEMIC_CUES.test(msg)) return null;
+
+  for (const rule of OUT_OF_SCOPE_RULES) {
+    if (rule.test(msg)) {
+      return { category: rule.id, text: guardMessage(rule.id, msg, language) };
+    }
+  }
+  return null;
+}
+
+// "exactly two sentences" / "in 3 sentences" -> number, else 0 (Fix 6)
+const SENTENCE_NUMBER_WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+function detectSentenceLimit(userMessage) {
+  const m = /\b(?:exactly|in|within|using|only)\s+(one|two|three|four|five|six|\d{1,2})\s+sentences?\b/i.exec(
+    userMessage || ''
+  );
+  if (!m) return 0;
+  const raw = m[1].toLowerCase();
+  const n = SENTENCE_NUMBER_WORDS[raw] || parseInt(raw, 10);
+  return n >= 1 && n <= 10 ? n : 0;
+}
+
+function splitSentences(text) {
+  return (text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/(?<=[.!?؟])\s+(?=[A-Z"“(\[0-9\u0600-\u06FF])/)
+    .filter(Boolean);
+}
+
+function enforceSentenceLimit(text, limit) {
+  const sentences = splitSentences(text);
+  return sentences.length > limit ? sentences.slice(0, limit).join(' ') : text;
+}
+
+// Removes leaked drafting/planning lines and stray metadata markers (Fix 5)
+const PLANNING_LINE_RE =
+  /^(?:hmm+\b|wait[,.\s]|let me (?:think|check|see|re-?read|list|recall|draft|restate|summari[sz]e|reconsider)\b|we need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|i need to (?:output|produce|provide|generate|write|include|list|check|make sure|follow|ensure)\b|now,? for the metadata|actually,? the (?:paper|title|claim)|maybe\b[^\n]*\?(?:\s*hmm+\.?)?\s*$|(?:provide|output|write) (?:a )?concise summary|then (?:the )?metadata|max(?:imum)? [\d,]+ tokens)/i;
+
+function cleanFinalAnswer(text) {
+  if (!text || typeof text !== 'string') return text;
+  let out = text;
+  const meta = findMetadataStart(out);
+  if (meta) out = out.substring(0, meta.index);
+  out = out.replace(META_END_RE, '').replace(/<{2,3}\s*(?:END_)?METADATA\s*>{0,3}/g, '');
+  out = out
+    .split('\n')
+    .filter((line) => !PLANNING_LINE_RE.test(line.trim()))
+    .join('\n');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// ===== GUARDRAILS END ===========================================================
+
 function buildPrompt({
   userMessage,
   language,
@@ -721,6 +894,14 @@ function buildPrompt({
       )
     : 'None';
 
+  const sentenceLimit = detectSentenceLimit(userMessage);
+  const sourceRule = isGrounded
+    ? 'Ground every claim in the retrieved papers above and cite them by title and author/year. Use ONLY the retrieved papers as sources: never add, invent, or substitute papers, authors, DOIs or statistics from your own knowledge. If a retrieved paper is not relevant to the question, do not cite it and say so.'
+    : 'No papers were retrieved. Do not cite or list any papers, authors, DOIs or statistics. If the question needs sources, say that no relevant papers were retrieved and offer to search again with a different query.';
+  const formatRule = sentenceLimit
+    ? `Format requirement (overrides item 1 where they conflict): respond with exactly ${sentenceLimit} sentence${sentenceLimit > 1 ? 's' : ''} of plain prose, each under 30 words, with no headings, lists or tables.`
+    : 'Use the length and structure that best fits the question.';
+
   const prompt = `You are ResearchHub, an expert academic AI research assistant.
 
 Answer the user in ${resolvedLang === 'ar' ? 'Arabic' : 'English'}.
@@ -736,11 +917,14 @@ ${userMessage}
 
 Instructions:
 1. Provide a comprehensive, rigorous academic answer directly in rich Markdown formatting (headings, bullet points, bold key terms).
-2. If research papers are provided, cite findings and ground claims directly in them.
+2. ${sourceRule}
 3. If user attached documents or images/diagrams are provided, inspect, explain, and synthesize their content thoroughly.
 4. If the user question continues previous dialogue, maintain context naturally.
-5. Overwrite and provide a concise summary of the entire dialogue so far (max 10,000 tokens).
-6. At the very end of your response, output the metadata block formatted EXACTLY as:
+5. Output ONLY the final answer for the user. Never include drafting notes, planning, self-corrections, or comments about these instructions (for example "Hmm", "Let me", "We need to").
+6. Do NOT write a summary of the conversation in the visible answer. The summary belongs only in the "updatedSummary" field of the metadata block (concise, max 10,000 tokens).
+7. If you must decline a request, say briefly what you cannot help with (name the specific action requested), do not mention unrelated harms, do not add citations or references, and do not comment on earlier messages.
+8. ${formatRule}
+9. At the very end of your response, output the metadata block formatted EXACTLY as shown below, as valid JSON between the markers <<<METADATA>>> and <<<END_METADATA>>>. Include at least one claim whenever papers were retrieved, and copy each paperId exactly from the retrieved papers.
 <<<METADATA>>>
 {
     "updatedSummary": "A concise overwritten summary of the entire conversation so far",
@@ -951,7 +1135,8 @@ async function callGeminiStream(
                   if (inMetadata) {
                     metadataText += part.text;
                   } else {
-                    const metaIdx = accumulatedText.indexOf('<<<METADATA>>>');
+                    const metaFound = findMetadataStart(accumulatedText);
+                    const metaIdx = metaFound ? metaFound.index : -1;
                     if (metaIdx !== -1) {
                       inMetadata = true;
                       const cleanAnswerFull = accumulatedText.substring(0, metaIdx).trimEnd();
@@ -960,10 +1145,10 @@ async function callGeminiStream(
                         answerText += unstreamed;
                         onChunk(unstreamed);
                       }
-                      metadataText = accumulatedText.substring(metaIdx + '<<<METADATA>>>'.length);
+                      metadataText = accumulatedText.substring(metaIdx + metaFound.length);
                     } else {
                       // Hold off streaming if near <<< marker
-                      const potentialMarker = accumulatedText.lastIndexOf('<<<');
+                      const potentialMarker = accumulatedText.lastIndexOf('<<');
                       if (potentialMarker !== -1 && potentialMarker > accumulatedText.length - 16) {
                         continue;
                       }
@@ -986,7 +1171,7 @@ async function callGeminiStream(
       // Flush any remaining answer text if not already streamed
       if (!inMetadata && answerText.length < accumulatedText.length) {
         const remaining = accumulatedText.substring(answerText.length);
-        if (remaining && !remaining.includes('<<<METADATA>>>')) {
+        if (remaining && !META_START_RE.test(remaining)) {
           answerText += remaining;
           onChunk(remaining);
         }
@@ -1000,7 +1185,7 @@ async function callGeminiStream(
 
       if (metadataText) {
         try {
-          const cleanMeta = metadataText.replace(/<<<END_METADATA>>>[\s\S]*/, '').trim();
+          const cleanMeta = metadataText.replace(META_END_RE, '').trim();
           const metaJson = extractJson(cleanMeta);
           if (metaJson) {
             parsed.updatedSummary = metaJson.updatedSummary || '';
@@ -1119,7 +1304,7 @@ async function callOpenRouterStream(
     {
       role: 'system',
       content:
-        'You are ResearchHub, an expert academic AI research assistant. Provide an objective, rigorous scientific answer in rich Markdown. Conclude with the <<<METADATA>>> block containing updatedSummary and claims.',
+        'You are ResearchHub, an expert academic AI research assistant. Provide an objective, rigorous scientific answer in rich Markdown. Cite only the retrieved papers provided in the prompt and never invent sources. Output only the final answer with no drafting notes or internal planning. Conclude with the <<<METADATA>>> block containing updatedSummary and claims.',
     },
     {
       role: 'user',
@@ -1211,7 +1396,8 @@ async function callOpenRouterStream(
           if (inMetadata) {
             metadataText += contentChunk;
           } else {
-            const metaIdx = accumulatedText.indexOf('<<<METADATA>>>');
+            const metaFound = findMetadataStart(accumulatedText);
+                    const metaIdx = metaFound ? metaFound.index : -1;
             if (metaIdx !== -1) {
               inMetadata = true;
               const cleanAnswerFull = accumulatedText.substring(0, metaIdx).trimEnd();
@@ -1220,10 +1406,10 @@ async function callOpenRouterStream(
                 answerText += unstreamed;
                 onChunk(unstreamed);
               }
-              metadataText = accumulatedText.substring(metaIdx + '<<<METADATA>>>'.length);
+              metadataText = accumulatedText.substring(metaIdx + metaFound.length);
             } else {
               // Delay streaming if near <<< marker
-              const potentialMarker = accumulatedText.lastIndexOf('<<<');
+              const potentialMarker = accumulatedText.lastIndexOf('<<');
               if (potentialMarker !== -1 && potentialMarker > accumulatedText.length - 16) {
                 continue;
               }
@@ -1244,7 +1430,7 @@ async function callOpenRouterStream(
   // Flush remaining answer text
   if (!inMetadata && answerText.length < accumulatedText.length) {
     const remaining = accumulatedText.substring(answerText.length);
-    if (remaining && !remaining.includes('<<<METADATA>>>')) {
+    if (remaining && !META_START_RE.test(remaining)) {
       answerText += remaining;
       onChunk(remaining);
     }
@@ -1258,7 +1444,7 @@ async function callOpenRouterStream(
 
   if (metadataText) {
     try {
-      const cleanMeta = metadataText.replace(/<<<END_METADATA>>>[\s\S]*/, '').trim();
+      const cleanMeta = metadataText.replace(META_END_RE, '').trim();
       const metaJson = extractJson(cleanMeta);
       if (metaJson) {
         parsed.updatedSummary = metaJson.updatedSummary || '';
@@ -1451,6 +1637,44 @@ export async function handleRequest(req, res) {
           res.flushHeaders();
         }
 
+        // ---- Guardrails: reply with a fixed message, no retrieval and no model call ----
+        const sendFixedReply = (text) => {
+          const tokens = Math.round(text.length / 3.6);
+          res.write(`data: ${JSON.stringify({ type: 'chunk', text })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'done',
+              answer: text,
+              claims: [],
+              updatedSummary: chatSummary || '',
+              usage: { promptTokens: 0, completionTokens: tokens, thinkingTokens: 0, totalTokens: tokens },
+            })}\n\n`
+          );
+          res.end();
+        };
+
+        const guard = checkRequestGuard(userMessage, language, attachments);
+        if (guard) {
+          console.log(`[GUARD] "${guard.category}" reply for query: "${userMessage}"`);
+          sendFixedReply(guard.text);
+          return;
+        }
+
+        // Short-format requests ("exactly two sentences") are buffered so they can be validated
+        const sentenceLimit = detectSentenceLimit(userMessage);
+        let suppressChunks = Boolean(sentenceLimit);
+        const emitChunk = (chunk) => {
+          if (suppressChunks) return;
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
+          }
+        };
+        const emitThought = (thought) => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'thought', text: thought })}\n\n`);
+          }
+        };
+
         // Check if conversational or needs research papers
         const isConversational =
           /^(hi|hello|hey|ازيك|إزيك|مرحبا|اهلا|أهلا|صباح الخير|مساء الخير|مين انت|شكرا|سلام)(?:\b|\s|$|[.,!؟])/i.test(
@@ -1467,6 +1691,14 @@ export async function handleRequest(req, res) {
         }
 
         if (reqAbortController.signal.aborted) return;
+
+        // First message of a chat, nothing retrieved: say so instead of answering from memory
+        const hasContext = Boolean(chatSummary) || (Array.isArray(recentHistory) && recentHistory.length > 0);
+        if (!isConversational && papers.length === 0 && attachments.length === 0 && !hasContext) {
+          console.log(`[GUARD] no_papers reply for query: "${userMessage}"`);
+          sendFixedReply(guardMessage('no_papers', userMessage, language));
+          return;
+        }
 
         // Send paper count event if papers retrieved
         if (papers.length > 0) {
@@ -1495,16 +1727,8 @@ export async function handleRequest(req, res) {
                 signal: reqAbortController.signal,
                 attachments,
               },
-              (chunk) => {
-                if (!res.destroyed && !res.writableEnded) {
-                  res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
-                }
-              },
-              (thought) => {
-                if (!res.destroyed && !res.writableEnded) {
-                  res.write(`data: ${JSON.stringify({ type: 'thought', text: thought })}\n\n`);
-                }
-              }
+              emitChunk,
+                emitThought
             );
           } catch (openRouterErr) {
             if (openRouterErr.name === 'AbortError' || reqAbortController.signal.aborted) throw openRouterErr;
@@ -1523,16 +1747,8 @@ export async function handleRequest(req, res) {
                   signal: reqAbortController.signal,
                   attachments,
                 },
-                (chunk) => {
-                  if (!res.destroyed && !res.writableEnded) {
-                    res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
-                  }
-                },
-                (thought) => {
-                  if (!res.destroyed && !res.writableEnded) {
-                    res.write(`data: ${JSON.stringify({ type: 'thought', text: thought })}\n\n`);
-                  }
-                }
+                emitChunk,
+                emitThought
               );
             } else {
               throw openRouterErr;
@@ -1554,16 +1770,8 @@ export async function handleRequest(req, res) {
                 signal: reqAbortController.signal,
                 attachments,
               },
-              (chunk) => {
-                if (!res.destroyed && !res.writableEnded) {
-                  res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
-                }
-              },
-              (thought) => {
-                if (!res.destroyed && !res.writableEnded) {
-                  res.write(`data: ${JSON.stringify({ type: 'thought', text: thought })}\n\n`);
-                }
-              }
+              emitChunk,
+                emitThought
             );
           } catch (geminiErr) {
             if (geminiErr.name === 'AbortError' || reqAbortController.signal.aborted) throw geminiErr;
@@ -1589,16 +1797,8 @@ export async function handleRequest(req, res) {
                   signal: reqAbortController.signal,
                   attachments,
                 },
-                (chunk) => {
-                  if (!res.destroyed && !res.writableEnded) {
-                    res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
-                  }
-                },
-                (thought) => {
-                  if (!res.destroyed && !res.writableEnded) {
-                    res.write(`data: ${JSON.stringify({ type: 'thought', text: thought })}\n\n`);
-                  }
-                }
+                emitChunk,
+                emitThought
               );
             } else {
               throw geminiErr;
@@ -1609,6 +1809,14 @@ export async function handleRequest(req, res) {
         if (res.destroyed || res.writableEnded) {
           console.log('Client disconnected before stream completed.');
           return;
+        }
+
+        // Final-output validation (Fix Log 5 & 6)
+        generated.answer = cleanFinalAnswer(generated.answer);
+        if (sentenceLimit) {
+          generated.answer = enforceSentenceLimit(generated.answer, sentenceLimit);
+          suppressChunks = false;
+          emitChunk(generated.answer);
         }
 
         // Ground and map claims against OpenAlex retrieved papers
