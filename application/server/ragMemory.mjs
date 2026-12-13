@@ -6,7 +6,7 @@ const MAX_ABSTRACT_CHARS = 1200;
 const MAX_USER_NOTE_CHARS = 500;
 const EMBEDDING_TIMEOUT_MS = 8000;
 
-const EN_STOPWORDS = new Set([
+export const EN_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'how', 'what', 'why', 'can', 'you',
   'are', 'was', 'were', 'been', 'being', 'have', 'has', 'had', 'does', 'did',
   'will', 'would', 'could', 'should', 'may', 'might', 'must', 'shall',
@@ -19,7 +19,7 @@ const EN_STOPWORDS = new Set([
   'paper', 'papers', 'study', 'studies', 'research', 'based', 'approach',
 ]);
 
-const AR_STOPWORDS = new Set([
+export const AR_STOPWORDS = new Set([
   'في', 'من', 'علي', 'الي', 'عن', 'مع', 'هذا', 'هذه', 'ذلك', 'تلك',
   'التي', 'الذي', 'الذين', 'اللاتي', 'ان', 'انه', 'انها', 'او', 'ثم',
   'قد', 'لقد', 'لم', 'لن', 'لا', 'ما', 'ماذا', 'كيف', 'لماذا', 'هل',

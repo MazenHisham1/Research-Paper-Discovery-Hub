@@ -12,6 +12,10 @@ import {
   extractPaperKeywords,
   isPlanningIntent,
   sanitizeRagPapers,
+  normalizeArabic,
+  cosineSimilarity,
+  EN_STOPWORDS,
+  AR_STOPWORDS,
 } from './ragMemory.mjs';
 
 // Load .env or .env.local from multiple possible locations
@@ -90,6 +94,31 @@ const CANDIDATE_MODELS = [
   'gemini-3.7-flash',
   'gemini-3.5-flash',
 ];
+
+// ===== Relevance scoring configuration (feature 9) ==============================
+// One place for every threshold and weight, so calibration (scripts/calibrate.mjs)
+// can change them together. See application/README.md "Relevance scoring & calibration".
+const SCORING_CONFIG = {
+  // A paper must reach T_KEEP to be used in an answer at all.
+  T_KEEP: 0.4,
+  // Papers at or above T_STRONG count as strong evidence for answer confidence.
+  T_STRONG: 0.6,
+  // A claim's best quoted sentence must reach T_SUPPORT for "source_supported".
+  T_SUPPORT: 0.35,
+  // Hybrid formula (embeddings available): semantic + term coverage + title match.
+  WEIGHTS: { semantic: 0.55, termCoverage: 0.3, titleMatch: 0.15 },
+  // Keyword-only formula (no embeddings): term coverage + title match.
+  KEYWORD_WEIGHTS: { termCoverage: 0.7, titleMatch: 0.3 },
+  // Raw cosine similarity is mapped to 0..1 with clamp((cos - lo) / (hi - lo)).
+  COSINE_NORMALIZATION: { lo: 0.45, hi: 0.85 },
+  // Candidates fetched from OpenAlex per query, and papers sent to the model.
+  PER_PAGE: 20,
+  TOP_K: 5,
+  TOP_K_PLANNING: 8,
+  // Embedding requests run with this many in parallel when batching is unavailable.
+  EMBED_CONCURRENCY: 5,
+  MAX_QUERY_TERMS: 12,
+};
 
 const VALID_THINKING_LEVELS = new Set(['auto', 'off', 'low', 'medium', 'high']);
 
@@ -490,6 +519,9 @@ function extractAcademicSearchTerms(userMessage) {
   };
 }
 
+const OPENALEX_SELECT_FIELDS =
+  'id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,open_access,cited_by_count,primary_topic';
+
 async function fetchOpenAlexSingle(searchQuery, signal, options = {}) {
   if (!searchQuery || !searchQuery.trim()) return [];
   const apiKeyParam = OPENALEX_API_KEY ? `&api_key=${encodeURIComponent(OPENALEX_API_KEY)}` : '';
@@ -498,17 +530,30 @@ async function fetchOpenAlexSingle(searchQuery, signal, options = {}) {
     Number.isFinite(minYearNum) && minYearNum >= 1900 && minYearNum <= 2100
       ? `&filter=publication_year:>=${Math.trunc(minYearNum)}`
       : '';
-  const url = `https://api.openalex.org/works?search=${encodeURIComponent(
-    searchQuery.trim()
-  )}&per-page=5&select=id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,open_access,cited_by_count,primary_topic${yearFilterParam}${apiKeyParam}`;
+  const perPage = Math.max(1, Math.min(50, Number(SCORING_CONFIG.PER_PAGE) || 20));
+  const buildUrl = (withRelevance) =>
+    `https://api.openalex.org/works?search=${encodeURIComponent(
+      searchQuery.trim()
+    )}&per-page=${perPage}&select=${OPENALEX_SELECT_FIELDS}${
+      withRelevance ? ',relevance_score' : ''
+    }${yearFilterParam}${apiKeyParam}`;
 
-  const res = await fetch(url, {
+  let res = await fetch(buildUrl(true), {
     signal,
     headers: { 'User-Agent': 'ResearchHub-Academic/1.0' }
   });
+  // relevance_score is only logged for calibration. If OpenAlex refuses it inside
+  // `select`, retry once without it so retrieval never breaks because of a log field.
+  if (res.status === 400) {
+    console.warn('OpenAlex rejected relevance_score in select; retrying without it.');
+    res = await fetch(buildUrl(false), {
+      signal,
+      headers: { 'User-Agent': 'ResearchHub-Academic/1.0' }
+    });
+  }
   if (!res.ok) return [];
   const data = await res.json();
-  return (data.results || []).map((item) => {
+  const results = (data.results || []).map((item) => {
     const authors = (item.authorships || [])
       .map((a) => a.author?.display_name)
       .filter(Boolean);
@@ -525,8 +570,20 @@ async function fetchOpenAlexSingle(searchQuery, signal, options = {}) {
       citedBy: typeof item.cited_by_count === 'number' ? item.cited_by_count : 0,
       topic: item.primary_topic?.display_name || '',
       sourceOrigin: 'openalex',
+      // OpenAlex's own BM25-style score is relative to the result set, not 0..1, so it
+      // is kept for logging/calibration only and never used in our relevance score.
+      openAlexRelevance: typeof item.relevance_score === 'number' ? item.relevance_score : null,
     };
   });
+  if (results.length > 0) {
+    console.log(
+      `OpenAlex returned ${results.length} works for "${searchQuery.trim()}" (relevance_score: ${results
+        .slice(0, 5)
+        .map((r) => (r.openAlexRelevance == null ? 'n/a' : Number(r.openAlexRelevance).toFixed(1)))
+        .join(', ')}${results.length > 5 ? ', ...' : ''})`
+    );
+  }
+  return results;
 }
 
 async function searchOpenAlex(userQuery, signal, preferences = null) {
@@ -577,6 +634,406 @@ async function searchOpenAlex(userQuery, signal, preferences = null) {
   }
 }
 
+// ===== Relevance scoring (feature 9), claim support, labels and evidence states ====
+
+// Words that describe the request rather than the research topic. They are removed
+// from the query before computing term coverage, on top of the shared EN stopwords.
+const QUERY_STOPWORDS = new Set([
+  'build', 'plan', 'planning', 'compare', 'comparing', 'comparison', 'compared', 'my', 'me', 'mine',
+  'saved', 'save', 'future', 'give', 'explain', 'explanation', 'summarize', 'summarise', 'summary',
+  'list', 'find', 'show', 'please', 'latest', 'recent', 'recently', 'new', 'newest', 'next', 'step',
+  'steps', 'help', 'want', 'need', 'know', 'learn', 'question', 'questions', 'answer', 'do', 'there',
+  'evidence', 'literature', 'article', 'articles', 'topic', 'topics', 'field', 'area', 'overview',
+  'review', 'reviews', 'work', 'works', 'make', 'get', 'look', 'looking', 'search', 'documents',
+  'document', 'source', 'sources', 'citation', 'citations', 'publication', 'publications', 'good',
+  'best', 'top', 'main', 'key', 'important', 'like', 'some', 'many', 'much', 'way', 'ways', 'thing',
+  'things', 'after', 'before', 'since', 'year', 'years', 'last', 'past', 'between', 'i', 'am', 'is',
+  'a', 'should', 'study', 'studies', 'describe', 'discuss', 'current', 'state', 'art', 'about',
+  'related', 'regarding', 'detail', 'details', 'simple', 'simply', 'brief', 'briefly', 'short',
+  'exactly', 'sentence', 'sentences', 'one', 'two', 'three', 'affect', 'affects', 'impact', 'impacts',
+  'effect', 'effects', 'influence', 'influences', 'role', 'difference', 'differences', 'application',
+  'applications', 'example', 'examples', 'type', 'types', 'kind', 'kinds',
+]);
+
+// Arabic words that describe the request (plan, explain, my saved papers...).
+const AR_QUERY_STOPWORDS = new Set([
+  'ضع', 'لي', 'خطه', 'بحث', 'بحثي', 'بحثيه', 'مستقبليه', 'مستقبلي', 'بناء', 'اوراق', 'الاوراق',
+  'ورقه', 'محفوظه', 'المحفوظه', 'اريد', 'عايز', 'ابحث', 'اشرح', 'وضح', 'قارن', 'مقارنه', 'دراسه',
+  'دراسات', 'ابحاث', 'اعطني', 'اذكر', 'ملخص', 'لخص', 'افضل', 'احدث', 'موضوع', 'سؤال', 'ممكن',
+  'عن', 'حول', 'ماهي', 'ماهو', 'اي', 'ايه', 'ازاي', 'بعد', 'منذ', 'عام', 'سنه',
+]);
+
+/**
+ * Light English stemmer shared by relevance terms and claim support, so "diseases",
+ * "disease", "achieved" and "achieves" compare equal.
+ * @param {string} token
+ * @returns {string}
+ */
+function stemTerm(token) {
+  let t = String(token || '').toLowerCase();
+  if (t.length > 4 && t.endsWith('ies')) t = `${t.slice(0, -3)}y`;
+  else if (t.length > 5 && t.endsWith('ing')) t = t.slice(0, -3);
+  else if (t.length > 4 && t.endsWith('ed')) t = t.slice(0, -2);
+  else if (t.length > 3 && t.endsWith('s') && !/(ss|us|is)$/.test(t)) t = t.slice(0, -1);
+  if (t.length > 4 && t.endsWith('e')) t = t.slice(0, -1);
+  return t;
+}
+
+function stripArabicArticle(token) {
+  return token.length >= 5 && token.startsWith('ال') ? token.slice(2) : token;
+}
+
+/**
+ * Stemmed content tokens of a text (Latin + normalized Arabic), stopwords removed.
+ * @param {string} text
+ * @param {{ extraStopwords?: boolean }} [options]
+ * @returns {Set<string>}
+ */
+function contentTokenSet(text, { extraStopwords = false } = {}) {
+  const out = new Set();
+  if (!text || typeof text !== 'string') return out;
+  for (const raw of text.toLowerCase().match(/[a-z0-9]+/g) || []) {
+    if (raw.length < 2 || EN_STOPWORDS.has(raw)) continue;
+    if (extraStopwords && QUERY_STOPWORDS.has(raw)) continue;
+    out.add(stemTerm(raw));
+  }
+  for (const raw of normalizeArabic(text).match(/[ء-ي]{2,}/g) || []) {
+    if (AR_STOPWORDS.has(raw)) continue;
+    const tok = stripArabicArticle(raw);
+    if (tok.length < 2 || AR_STOPWORDS.has(tok)) continue;
+    if (extraStopwords && (AR_QUERY_STOPWORDS.has(raw) || AR_QUERY_STOPWORDS.has(tok))) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+/**
+ * Important query terms used for term coverage and title match. They come from the
+ * same sources as the OpenAlex tier-1 query (extractAcademicSearchTerms): Latin
+ * tokens of the (typo-corrected) question plus English concepts mapped from the
+ * Arabic academic dictionary. A dictionary concept counts as one term and is found
+ * in a paper by its English words or by its Arabic pattern.
+ * @param {string} query
+ * @returns {Array<{ label: string, enTokens: string[], minMatch: number, pattern?: RegExp, arTokens?: string[] }>}
+ */
+function extractQueryTerms(query) {
+  const text = correctAcademicTypos(String(query || ''));
+  const normalizedText = normalizeArabic(text);
+  const terms = [];
+  const seen = new Set();
+
+  for (const entry of ARABIC_ACADEMIC_DICT) {
+    if (!(entry.pattern.test(text) || entry.pattern.test(normalizedText))) continue;
+    const label = entry.en.toLowerCase();
+    if (seen.has(`concept:${label}`)) continue;
+    seen.add(`concept:${label}`);
+    const enTokens = [...contentTokenSet(entry.en)];
+    for (const tok of enTokens) seen.add(`tok:${tok}`);
+    terms.push({
+      label,
+      enTokens,
+      minMatch: Math.max(1, Math.ceil(enTokens.length / 2)),
+      pattern: entry.pattern,
+    });
+  }
+
+  for (const raw of text.toLowerCase().match(/[a-z0-9]+/g) || []) {
+    if (raw.length < 2 || /^\d+$/.test(raw)) continue;
+    if (EN_STOPWORDS.has(raw) || QUERY_STOPWORDS.has(raw)) continue;
+    const stem = stemTerm(raw);
+    if (seen.has(`tok:${stem}`)) continue;
+    seen.add(`tok:${stem}`);
+    terms.push({ label: raw, enTokens: [stem], minMatch: 1 });
+  }
+
+  // Arabic question with no dictionary concept and no Latin words: use its Arabic words.
+  if (terms.length === 0) {
+    for (const tok of contentTokenSet(text, { extraStopwords: true })) {
+      if (!/[ء-ي]/.test(tok) || seen.has(`ar:${tok}`)) continue;
+      seen.add(`ar:${tok}`);
+      terms.push({ label: tok, enTokens: [], arTokens: [tok], minMatch: 1 });
+    }
+  }
+
+  return terms.slice(0, SCORING_CONFIG.MAX_QUERY_TERMS);
+}
+
+function termFoundIn(term, tokenSet, rawText, normalizedText) {
+  if (term.pattern && (term.pattern.test(rawText) || term.pattern.test(normalizedText))) return true;
+  if (Array.isArray(term.arTokens) && term.arTokens.some((t) => tokenSet.has(t))) return true;
+  if (term.enTokens.length > 0) {
+    const hits = term.enTokens.filter((t) => tokenSet.has(t)).length;
+    return hits >= term.minMatch;
+  }
+  return false;
+}
+
+/**
+ * Keyword part of the relevance score: fraction of query terms found in the paper
+ * (title + abstract, plus saved-paper tags and topic) and in the title alone.
+ * @param {Array} terms from extractQueryTerms
+ * @param {object} paper
+ */
+function computeKeywordMatch(terms, paper) {
+  const title = String(paper?.title || '');
+  const tags = Array.isArray(paper?.tags) ? paper.tags.filter((t) => typeof t === 'string').join(' ') : '';
+  const fullText = [title, paper?.abstract || '', paper?.topic || '', tags].filter(Boolean).join(' \n ');
+  const titleSet = contentTokenSet(title);
+  const fullSet = contentTokenSet(fullText);
+  const titleNorm = normalizeArabic(title);
+  const fullNorm = normalizeArabic(fullText);
+
+  const termsFound = [];
+  let inTitle = 0;
+  for (const term of terms) {
+    if (termFoundIn(term, fullSet, fullText, fullNorm)) termsFound.push(term.label);
+    if (termFoundIn(term, titleSet, title, titleNorm)) inTitle += 1;
+  }
+  const total = terms.length;
+  return {
+    termCoverage: total ? termsFound.length / total : 0,
+    titleMatch: total ? inTitle / total : 0,
+    termsFound,
+    termsTotal: total,
+  };
+}
+
+function roundScore(value) {
+  return Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 1000) / 1000;
+}
+
+function normalizeCosine(cos) {
+  const { lo, hi } = SCORING_CONFIG.COSINE_NORMALIZATION;
+  if (!Number.isFinite(cos) || hi <= lo) return 0;
+  return roundScore((cos - lo) / (hi - lo));
+}
+
+/**
+ * Combine the parts into the absolute 0..1 relevance score.
+ * Citations and year are deliberately NOT part of it (they only break ties later).
+ */
+function combineRelevance({ semantic, termCoverage, titleMatch, termsTotal }) {
+  const hasSemantic = typeof semantic === 'number' && Number.isFinite(semantic);
+  if (hasSemantic) {
+    if (!termsTotal) return { relevance: roundScore(semantic), scoreMethod: 'hybrid' };
+    const w = SCORING_CONFIG.WEIGHTS;
+    return {
+      relevance: roundScore(w.semantic * semantic + w.termCoverage * termCoverage + w.titleMatch * titleMatch),
+      scoreMethod: 'hybrid',
+    };
+  }
+  const k = SCORING_CONFIG.KEYWORD_WEIGHTS;
+  return {
+    relevance: roundScore(k.termCoverage * termCoverage + k.titleMatch * titleMatch),
+    scoreMethod: 'keyword',
+  };
+}
+
+// In-memory cache of paper embeddings (default Gemini embedder only), keyed by paper id.
+const MAX_EMBEDDING_CACHE = 2000;
+const paperEmbeddingCache = new Map();
+
+function clearScoringCache() {
+  paperEmbeddingCache.clear();
+}
+
+function paperCacheKey(paper) {
+  return String(paper?.id || paper?.doi || paper?.title || '').trim().toLowerCase();
+}
+
+function paperEmbeddingText(paper) {
+  return [paper?.title || '', paper?.abstract || ''].filter(Boolean).join('\n').slice(0, 4000);
+}
+
+function isUsableVector(vec) {
+  return Array.isArray(vec) && vec.length > 0 && vec.every((v) => Number.isFinite(v));
+}
+
+// Gemini keys start with "AIza"; an OpenRouter key ("sk-or-...") can never embed, so
+// we skip the embedding call instead of wasting a request on a sure failure.
+function canEmbedWithKey(apiKey) {
+  return typeof apiKey === 'string' && apiKey.trim().length > 0 && !/^sk-or-/i.test(apiKey.trim());
+}
+
+async function batchEmbedTexts(texts, apiKey) {
+  const model = 'gemini-embedding-001';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:batchEmbedContents?key=${encodeURIComponent(apiKey.trim())}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requests: texts.map((text) => ({ model: `models/${model}`, content: { parts: [{ text }] } })),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const vectors = Array.isArray(data?.embeddings) ? data.embeddings.map((e) => e?.values) : null;
+    if (!vectors || vectors.length !== texts.length) return null;
+    return vectors.map((v) => (isUsableVector(v) ? v : null));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length).fill(null);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch {
+        results[idx] = null;
+      }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function embedPapers(papers, embed, { apiKey = null, useCache = false } = {}) {
+  const vectors = new Array(papers.length).fill(null);
+  const missing = [];
+  papers.forEach((paper, idx) => {
+    const key = paperCacheKey(paper);
+    if (useCache && key && paperEmbeddingCache.has(key)) {
+      vectors[idx] = paperEmbeddingCache.get(key);
+    } else if (paperEmbeddingText(paper)) {
+      missing.push(idx);
+    }
+  });
+  if (missing.length === 0) return vectors;
+
+  const texts = missing.map((idx) => paperEmbeddingText(papers[idx]));
+  let fresh = apiKey ? await batchEmbedTexts(texts, apiKey) : null;
+  if (!fresh) {
+    fresh = await mapWithConcurrency(texts, SCORING_CONFIG.EMBED_CONCURRENCY, (text) => embed(text));
+  }
+  missing.forEach((paperIdx, i) => {
+    const vec = isUsableVector(fresh[i]) ? fresh[i] : null;
+    vectors[paperIdx] = vec;
+    const key = paperCacheKey(papers[paperIdx]);
+    if (useCache && vec && key) {
+      if (paperEmbeddingCache.size >= MAX_EMBEDDING_CACHE) {
+        paperEmbeddingCache.delete(paperEmbeddingCache.keys().next().value);
+      }
+      paperEmbeddingCache.set(key, vec);
+    }
+  });
+  return vectors;
+}
+
+/**
+ * Score every paper against the question with an absolute 0..1 relevance.
+ * Hybrid (embeddings) when possible, keyword-only otherwise. Never throws.
+ * @param {string} query
+ * @param {object[]} papers
+ * @param {string} apiKey Gemini key for embeddings (optional)
+ * @param {{ embedFn?: (text: string) => Promise<number[] | null> }} [options]
+ * @returns {Promise<object[]>} copies of the papers with relevance and relevanceBreakdown
+ */
+export async function scorePapers(query, papers, apiKey, { embedFn } = {}) {
+  const list = Array.isArray(papers) ? papers.filter((p) => p && typeof p === 'object') : [];
+  if (list.length === 0) return [];
+  const terms = extractQueryTerms(query);
+
+  let vectors = new Array(list.length).fill(null);
+  let queryVec = null;
+  try {
+    const usingDefault = typeof embedFn !== 'function';
+    const embed = usingDefault
+      ? canEmbedWithKey(apiKey)
+        ? (text) => computeTextEmbedding(text, apiKey)
+        : null
+      : embedFn;
+    if (embed) {
+      queryVec = await embed(String(query || ''));
+      // Only embed the papers when the question itself could be embedded.
+      if (isUsableVector(queryVec)) {
+        vectors = await embedPapers(list, embed, {
+          apiKey: usingDefault ? apiKey : null,
+          useCache: usingDefault,
+        });
+      } else {
+        queryVec = null;
+      }
+    }
+  } catch (err) {
+    console.warn('Relevance scoring: embeddings failed, using keyword match only.', err?.message || err);
+    queryVec = null;
+    vectors = new Array(list.length).fill(null);
+  }
+
+  return list.map((paper, idx) => {
+    const keyword = computeKeywordMatch(terms, paper);
+    const vec = vectors[idx];
+    const semantic =
+      queryVec && isUsableVector(vec) && vec.length === queryVec.length
+        ? normalizeCosine(cosineSimilarity(queryVec, vec))
+        : null;
+    const { relevance, scoreMethod } = combineRelevance({ semantic, ...keyword });
+    return {
+      ...paper,
+      relevance,
+      relevanceBreakdown: {
+        semantic,
+        termCoverage: roundScore(keyword.termCoverage),
+        titleMatch: roundScore(keyword.titleMatch),
+        termsFound: keyword.termsFound,
+        termsTotal: keyword.termsTotal,
+        scoreMethod,
+      },
+    };
+  });
+}
+
+function normalizePaperRef(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\/(?:www\.)?openalex\.org\//, '')
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//, '')
+    .replace(/^doi:\s*/, '');
+}
+
+/**
+ * Apply user exclusions (papers flagged in feedback), the T_KEEP threshold, sort by
+ * relevance (citations only break ties) and cut to topK.
+ * @returns {{ candidates: object[], kept: object[], excludedCount: number }}
+ */
+function selectPapersForPrompt(scoredPapers, { excludedPaperIds = [], topK = SCORING_CONFIG.TOP_K } = {}) {
+  const excluded = new Set(
+    (Array.isArray(excludedPaperIds) ? excludedPaperIds : [])
+      .filter((v) => typeof v === 'string' || typeof v === 'number')
+      .slice(0, 200)
+      .map(normalizePaperRef)
+      .filter(Boolean)
+  );
+  const isExcluded = (p) =>
+    excluded.size > 0 &&
+    [p.id, p.doi, p.paperLink].some((ref) => {
+      const norm = normalizePaperRef(ref);
+      return norm && excluded.has(norm);
+    });
+
+  const candidates = (scoredPapers || []).filter((p) => p && !isExcluded(p));
+  const kept = candidates
+    .filter((p) => Number(p.relevance) >= SCORING_CONFIG.T_KEEP)
+    .sort(
+      (a, b) =>
+        Number(b.relevance) - Number(a.relevance) || (Number(b.citedBy) || 0) - (Number(a.citedBy) || 0)
+    )
+    .slice(0, Math.max(1, topK));
+  return { candidates, kept, excludedCount: (scoredPapers || []).length - candidates.length };
+}
+
 function formatPaperAuthors(authors) {
   if (Array.isArray(authors)) {
     return authors.filter(Boolean).join(', ') || 'Academic Researchers';
@@ -589,7 +1046,7 @@ function formatPaperAuthors(authors) {
 
 function extractKeyQuote(abstract, title) {
   if (!abstract || typeof abstract !== 'string' || !abstract.trim()) {
-    return title || 'Scholarly literature verified in OpenAlex academic corpus.';
+    return title || 'No abstract available.';
   }
   const clean = abstract.trim();
   const sentences = clean
@@ -617,52 +1074,133 @@ function extractKeyQuote(abstract, title) {
   return sentences.slice(0, 2).join(' ');
 }
 
-function getCitationCheckStatus(paper) {
-  return paper?.sourceOrigin === 'rag_memory'
-    ? 'Paper and abstract found; verified in academic corpus.'
-    : 'Paper and abstract found; verified in OpenAlex corpus.';
+function paperHasAbstract(paper) {
+  return Boolean(paper && typeof paper.abstract === 'string' && paper.abstract.trim().length > 40);
 }
 
-function createEvidenceItem(paper, rank) {
+function splitAbstractSentences(abstract) {
+  const clean = String(abstract || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const sentences = clean
+    .split(/(?<=[.?!؟])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 20);
+  return sentences.length > 0 ? sentences : [clean];
+}
+
+/**
+ * Token-overlap similarity of a claim to a sentence, 0..1. Mostly "how much of the
+ * claim does the sentence contain" (coverage), with a small Jaccard term so that
+ * a focused sentence beats a long one with the same overlap.
+ */
+function claimSentenceSimilarity(claimTokens, sentence) {
+  if (!claimTokens || claimTokens.size === 0) return 0;
+  const sentTokens = contentTokenSet(sentence);
+  if (sentTokens.size === 0) return 0;
+  let overlap = 0;
+  for (const tok of claimTokens) if (sentTokens.has(tok)) overlap += 1;
+  const coverage = overlap / claimTokens.size;
+  const jaccard = overlap / (claimTokens.size + sentTokens.size - overlap);
+  return roundScore(0.75 * coverage + 0.25 * jaccard);
+}
+
+/**
+ * Claim-aware quote (claim support, level 2): the abstract sentence most similar to the
+ * claim and its similarity as supportScore.
+ * @param {string} abstract
+ * @param {string} claimText
+ * @returns {{ sentence: string, score: number }}
+ */
+function selectSupportingSentence(abstract, claimText) {
+  const sentences = splitAbstractSentences(abstract);
+  const claimTokens = contentTokenSet(claimText);
+  let best = { sentence: sentences[0] || '', score: 0 };
+  for (const sentence of sentences) {
+    const score = claimSentenceSimilarity(claimTokens, sentence);
+    if (score > best.score) best = { sentence, score };
+  }
+  return best;
+}
+
+function getCitationCheckStatus(paper) {
+  const hasAbstract = paper && 'hasAbstract' in paper ? Boolean(paper.hasAbstract) : paperHasAbstract(paper);
+  if (paper?.sourceOrigin === 'rag_memory') {
+    return hasAbstract
+      ? 'Paper and abstract found in your saved papers (not checked against full text).'
+      : 'Paper found in your saved papers; no abstract available (title only, not checked against full text).';
+  }
+  return hasAbstract
+    ? 'Paper and abstract found in OpenAlex (not checked against full text).'
+    : 'Paper found in OpenAlex; no abstract available (title only, not checked against full text).';
+}
+
+function normalizeStance(rawStance) {
+  const s = String(rawStance || '').trim().toLowerCase();
+  return /^(contradict|refut|oppos|disagree|against)/.test(s) ? 'contradicts' : 'supports';
+}
+
+/**
+ * One evidence card for a claim.
+ * @param {object} paper scored paper
+ * @param {number} rank position of the paper in the prompt list
+ * @param {string} [claimText] claim this paper is evidence for (enables claim support)
+ * @param {'supports'|'contradicts'} [stance]
+ */
+function createEvidenceItem(paper, rank, claimText = '', stance = 'supports') {
   const sourceOrigin = paper.sourceOrigin || 'openalex';
-  const citationCheckStatus = getCitationCheckStatus({ sourceOrigin });
+  const hasAbstract = paperHasAbstract(paper);
   const authorsStr = formatPaperAuthors(paper.authors);
   const passage =
     paper.abstract && paper.abstract.trim()
       ? paper.abstract.trim()
-      : paper.title ||
-        (sourceOrigin === 'rag_memory'
-          ? 'Scholarly record verified in academic corpus.'
-          : 'Scholarly abstract verified in OpenAlex corpus.');
-  const directQuote = extractKeyQuote(paper.abstract, paper.title);
+      : paper.title || 'No abstract available.';
+
+  let quote;
+  let supportScore;
+  const claim = typeof claimText === 'string' ? claimText.trim() : '';
+  if (claim && hasAbstract) {
+    const best = selectSupportingSentence(paper.abstract, claim);
+    quote = best.sentence || extractKeyQuote(paper.abstract, paper.title);
+    supportScore = best.score;
+  } else if (claim) {
+    // Title only: the title is all we can compare the claim with.
+    quote = paper.title || 'No abstract available.';
+    supportScore = claimSentenceSimilarity(contentTokenSet(claim), paper.title || '');
+  } else {
+    quote = extractKeyQuote(paper.abstract, paper.title);
+  }
+
   const link =
     paper.paperLink ||
     paper.doi ||
-    paper.id ||
-    (paper.id ? `https://openalex.org/${paper.id}` : '#');
-
-  const locationDescriptors = [
-    'Abstract & Core Findings (Section §1: Literature Corpus)',
-    'Methodology & Empirical Results (Section §2: Primary Corpus)',
-    'Experimental Evaluation & Analysis (Section §3: Verified Corpus)',
-    'Comparative Analysis & Benchmarks (Section §4: Academic Corpus)',
-    'Theoretical Framework & Discussion (Section §5: Synthesis Corpus)',
-  ];
+    (paper.id ? (/^https?:\/\//i.test(paper.id) ? paper.id : `https://openalex.org/${paper.id}`) : '#');
+  const relevance = Number.isFinite(paper.relevance) ? paper.relevance : undefined;
+  const year = Number(paper.publicationYear);
 
   return {
     paperId: paper.id,
     paperTitle: paper.title || 'Academic Research Article',
     authors: authorsStr,
-    publicationYear: Number(paper.publicationYear) || new Date().getFullYear(),
+    publicationYear: Number.isFinite(year) && year > 0 ? year : undefined,
     sourcePassage: passage,
     paperLink: link,
-    retrievalScore: Number((1.0 / (rank + 1)).toFixed(2)),
-    evidenceStatus: 'verified',
+    // Kept for older clients: now the real relevance, not 1/(rank+1).
+    retrievalScore: relevance,
+    relevance,
+    relevanceBreakdown: paper.relevanceBreakdown || undefined,
+    supportScore,
+    stance: stance === 'contradicts' ? 'contradicts' : 'supports',
+    hasAbstract,
+    evidenceStatus: hasAbstract ? 'available' : 'incomplete',
     sourceOrigin,
-    citationCheckStatus,
+    citationCheckStatus: getCitationCheckStatus({ sourceOrigin, hasAbstract }),
     searchRank: rank + 1,
-    quote: directQuote,
-    quoteLocation: locationDescriptors[rank % locationDescriptors.length],
+    quote,
+    quoteLocation: hasAbstract
+      ? 'Abstract'
+      : sourceOrigin === 'rag_memory'
+      ? 'Title only (no abstract available)'
+      : 'Title only (no abstract in OpenAlex)',
     journal: paper.journal || '',
     citedBy: typeof paper.citedBy === 'number' ? paper.citedBy : 0,
     oaUrl: paper.oaUrl || '',
@@ -670,32 +1208,85 @@ function createEvidenceItem(paper, rank) {
   };
 }
 
-function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto') {
-  if (!papers || papers.length === 0) {
-    return [];
-  }
+const VALID_LABELS = new Set(['source_supported', 'ai_interpretation', 'ai_recommendation', 'unverified_hypothesis']);
 
+function canonicalLabel(rawLabel) {
+  return String(rawLabel || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\-]+/g, '_');
+}
+
+/**
+ * The server, not the model, decides the final label of a claim.
+ * - unknown label -> source_supported (then checked like any source_supported claim)
+ * - no evidence -> unverified_hypothesis (except a recommendation, which is advice)
+ * - source_supported whose best supporting quote is below T_SUPPORT -> ai_interpretation
+ * @param {string} rawLabel
+ * @param {object[]} evidence evidence items (with supportScore and stance)
+ * @returns {'source_supported'|'ai_interpretation'|'ai_recommendation'|'unverified_hypothesis'}
+ */
+function normalizeClaimLabel(rawLabel, evidence) {
+  const list = Array.isArray(evidence) ? evidence : [];
+  const canonical = canonicalLabel(rawLabel);
+  let label = VALID_LABELS.has(canonical) ? canonical : 'source_supported';
+  if (list.length === 0) {
+    return label === 'ai_recommendation' ? label : 'unverified_hypothesis';
+  }
+  if (label === 'source_supported') {
+    const bestSupport = Math.max(
+      0,
+      ...list.filter((e) => (e?.stance || 'supports') === 'supports').map((e) => Number(e?.supportScore) || 0)
+    );
+    if (bestSupport < SCORING_CONFIG.T_SUPPORT) label = 'ai_interpretation';
+  }
+  return label;
+}
+
+/**
+ * Evidence state of a claim (feature 4).
+ * @param {object[]} evidence
+ * @returns {'available'|'incomplete'|'conflicting'|'unavailable'}
+ */
+function computeClaimEvidenceState(evidence) {
+  if (!Array.isArray(evidence) || evidence.length === 0) return 'unavailable';
+  const stances = new Set(evidence.map((e) => e?.stance || 'supports'));
+  if (stances.has('supports') && stances.has('contradicts')) return 'conflicting';
+  if (evidence.every((e) => !e?.hasAbstract)) return 'incomplete';
+  return 'available';
+}
+
+// Marks claims built by the server directly from a paper (fallback synthesis). A Symbol
+// cannot come from model JSON, so the model can never claim this status for itself.
+const SERVER_SOURCE_CLAIM = Symbol('serverSourceClaim');
+
+function claimCitationStatus(evidence) {
+  if (!evidence.length) return 'No retrieved paper backs this claim.';
+  const primary = evidence.find((e) => e.hasAbstract) || evidence[0];
+  return getCitationCheckStatus({ sourceOrigin: primary.sourceOrigin, hasAbstract: primary.hasAbstract });
+}
+
+function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto') {
+  const paperList = Array.isArray(papers) ? papers : [];
   const isArabic =
-    language === 'ar' || (language === 'auto' && /[\u0600-\u06FF]/.test(userMessage));
+    language === 'ar' || (language === 'auto' && /[؀-ۿ]/.test(userMessage));
   const mappedClaims = [];
   const matchedPaperIds = new Set();
 
   const findPaper = (ref) => {
     if (!ref) return null;
     const refStr = String(ref).trim().toLowerCase();
-    const cleanRef = refStr
-      .replace(/^https?:\/\/openalex\.org\//i, '')
-      .replace(/^https?:\/\/doi\.org\//i, '');
+    const cleanRef = normalizePaperRef(refStr);
 
-    for (let i = 0; i < papers.length; i++) {
-      const p = papers[i];
+    for (let i = 0; i < paperList.length; i++) {
+      const p = paperList[i];
       const pId = (p.id || '').trim().toLowerCase();
-      const cleanPId = pId.replace(/^https?:\/\/openalex\.org\//i, '');
+      const cleanPId = normalizePaperRef(pId);
       if (pId === refStr || (cleanRef && cleanPId && (cleanPId === cleanRef || pId.endsWith(cleanRef)))) {
         return { paper: p, rank: i };
       }
       const pDoi = (p.doi || '').trim().toLowerCase();
-      const cleanPDoi = pDoi.replace(/^https?:\/\/doi\.org\//i, '');
+      const cleanPDoi = normalizePaperRef(pDoi);
       if (pDoi === refStr || (cleanRef && cleanPDoi && cleanPDoi === cleanRef)) {
         return { paper: p, rank: i };
       }
@@ -707,79 +1298,210 @@ function buildFinalClaims(rawClaims, papers, userMessage = '', language = 'auto'
     return null;
   };
 
-  // 1. Process any claims returned by LLM
+  // 1. Claims returned by the model (or built by the fallback synthesis)
   if (Array.isArray(rawClaims) && rawClaims.length > 0) {
-    for (let cIdx = 0; cIdx < rawClaims.length; cIdx++) {
-      const c = rawClaims[cIdx];
+    for (const c of rawClaims) {
       if (!c || typeof c !== 'object') continue;
 
       const claimText = typeof c.text === 'string' && c.text.trim() ? c.text.trim() : '';
+      if (!claimText) continue;
       const claimType = typeof c.type === 'string' && c.type.trim() ? c.type.trim() : 'empirical';
+      // For answers in Arabic the model may add an English version used only for matching.
+      const matchText = typeof c.textEn === 'string' && c.textEn.trim() ? c.textEn.trim() : claimText;
       const evidenceList = [];
+      const addEvidence = (match, stance) => {
+        if (!match || evidenceList.some((e) => e.paperId === match.paper.id)) return;
+        evidenceList.push(createEvidenceItem(match.paper, match.rank, matchText, stance));
+        matchedPaperIds.add(match.paper.id);
+      };
 
-      // Check direct paper reference (c.paperId, c.id, c.paperTitle, etc.)
-      const directMatch = findPaper(c.paperId || c.id || c.paperTitle);
-      if (directMatch) {
-        evidenceList.push(createEvidenceItem(directMatch.paper, directMatch.rank));
-        matchedPaperIds.add(directMatch.paper.id);
-      }
+      // Older format: a single paperId on the claim
+      addEvidence(findPaper(c.paperId || c.id || c.paperTitle), normalizeStance(c.stance));
 
-      // Check evidence array if provided by model
+      // New format: evidence: [{ paperId, stance }]
       if (Array.isArray(c.evidence)) {
         for (const item of c.evidence) {
           if (!item) continue;
-          const evMatch = findPaper(item.paperId || item.id || item.paperTitle || item.paperLink);
-          if (evMatch) {
-            if (!evidenceList.some((e) => e.paperId === evMatch.paper.id)) {
-              evidenceList.push(createEvidenceItem(evMatch.paper, evMatch.rank));
-              matchedPaperIds.add(evMatch.paper.id);
-            }
-          }
+          const ref = typeof item === 'string' ? item : item.paperId || item.id || item.paperTitle || item.paperLink;
+          addEvidence(findPaper(ref), normalizeStance(item.stance));
         }
       }
 
-      // Claims that do not match a retrieved paper are dropped (never paired with an arbitrary paper).
+      // Claims without a matching retrieved paper are kept, honestly labelled, with no evidence.
+      const label =
+        c[SERVER_SOURCE_CLAIM] && evidenceList.length > 0
+          ? 'source_supported'
+          : normalizeClaimLabel(c.label, evidenceList);
 
-      if (claimText && evidenceList.length > 0) {
-        const primaryOrigin = evidenceList.some((e) => e.sourceOrigin === 'rag_memory')
-          ? 'rag_memory'
-          : 'openalex';
-        mappedClaims.push({
-          text: claimText,
-          type: claimType,
-          citationCheckStatus: getCitationCheckStatus({ sourceOrigin: primaryOrigin }),
-          evidence: evidenceList,
-        });
-      }
+      mappedClaims.push({
+        text: claimText,
+        type: claimType,
+        label,
+        evidenceState: computeClaimEvidenceState(evidenceList),
+        citationCheckStatus: claimCitationStatus(evidenceList),
+        evidence: evidenceList,
+      });
     }
   }
 
-  // 2. Guarantee EVERY retrieved paper from OpenAlex or RAG memory is converted into a structured claim!
-  papers.forEach((paper, rank) => {
-    if (!matchedPaperIds.has(paper.id)) {
-      const authorsBrief =
-        paper.authors && paper.authors.length > 0
-          ? paper.authors.slice(0, 2).join(', ')
-          : isArabic
-          ? 'باحثون أكاديميون'
-          : 'Academic Researchers';
-      const yearStr = paper.publicationYear ? ` (${paper.publicationYear})` : '';
-
-      const claimStatement = isArabic
-        ? `أكدت دراسة "${paper.title}" (${authorsBrief}${yearStr}) على أهمية وتطبيقات النتائج العلمية والأدلة المنهجية في هذا المجال.`
-        : `Empirical findings in "${paper.title}" (${authorsBrief}${yearStr}) substantiate the methodology and domain evidence.`;
-
-      mappedClaims.push({
-        text: claimStatement,
-        type: 'empirical',
-        citationCheckStatus: getCitationCheckStatus(paper),
-        evidence: [createEvidenceItem(paper, rank)],
-      });
-      matchedPaperIds.add(paper.id);
-    }
+  // 2. Every retrieved paper not cited by a claim is still shown, as a "related paper"
+  //    (never presented as a source-supported finding).
+  paperList.forEach((paper, rank) => {
+    if (matchedPaperIds.has(paper.id)) return;
+    const evidence = [createEvidenceItem(paper, rank)];
+    mappedClaims.push({
+      text: isArabic
+        ? 'ورقة ذات صلة تم استرجاعها؛ لم يُستخرج منها ادعاء محدد.'
+        : 'Related paper retrieved; no specific claim extracted.',
+      type: 'related',
+      label: 'related_paper',
+      evidenceState: computeClaimEvidenceState(evidence),
+      citationCheckStatus: claimCitationStatus(evidence),
+      evidence,
+    });
+    matchedPaperIds.add(paper.id);
   });
 
   return mappedClaims;
+}
+
+// ===== Answer confidence (feature 8) ============================================
+
+const CONFIDENCE_ORDER = ['none', 'low', 'medium', 'high'];
+function capConfidence(level, max) {
+  return CONFIDENCE_ORDER.indexOf(level) > CONFIDENCE_ORDER.indexOf(max) ? max : level;
+}
+
+const NUMBER_QUESTION_RE =
+  /\b(?:accuracy|precision|recall|f1|auc|percent(?:age)?|rate|sample size|how many|how much|number of|effect size|p-value|odds ratio|average|statistics?)\b|%|نسبة|نسبه|دقة|دقه|حجم العين|كم عدد|\bكم\b/i;
+
+/**
+ * Earliest publication year the question (or the user's settings) asks for, or null.
+ * @param {string} userMessage
+ * @param {object} prefs
+ */
+function detectRequestedMinYear(userMessage, prefs) {
+  const msg = String(userMessage || '');
+  const currentYear = new Date().getFullYear();
+  let minYear = null;
+  const take = (y) => {
+    if (Number.isFinite(y) && y >= 1900 && y <= currentYear + 1) minYear = Math.max(minYear ?? 0, y);
+  };
+  let m = /\b(?:after|post|newer than|later than)\s+((?:19|20)\d{2})\b/i.exec(msg);
+  if (m) take(Number(m[1]) + 1);
+  m = /\b(?:since|from|starting|as of)\s+((?:19|20)\d{2})\b/i.exec(msg);
+  if (m) take(Number(m[1]));
+  m = /\b((?:19|20)\d{2})\s*(?:onwards?|or later|and later|\+)/i.exec(msg);
+  if (m) take(Number(m[1]));
+  m = /\b(?:last|past)\s+(\d{1,2})\s+years?\b/i.exec(msg);
+  if (m) take(currentYear - Number(m[1]));
+  m = /(?:بعد)\s*(?:عام|سنة|سنه)?\s*((?:19|20)\d{2})/.exec(msg);
+  if (m) take(Number(m[1]) + 1);
+  m = /(?:منذ|من)\s*(?:عام|سنة|سنه)\s*((?:19|20)\d{2})/.exec(msg);
+  if (m) take(Number(m[1]));
+  const prefYear = Number(prefs?.minPublicationYear);
+  if (Number.isFinite(prefYear)) take(Math.trunc(prefYear));
+  return minYear;
+}
+
+/**
+ * How sure the answer can be, computed by the server (never left to the model).
+ * @param {{ papers?: object[], claims?: object[]|null, userMessage?: string, prefs?: object, allScoredPapers?: object[] }} input
+ *   papers: papers used for the answer (scored, normally all >= T_KEEP);
+ *   allScoredPapers: every scored candidate (to report "possibly related" titles);
+ *   claims: final claims (after buildFinalClaims) for conditions 4-6, or null before the model call.
+ * @returns {{ level: 'none'|'low'|'medium'|'high', reasons: string[], topScores: number[], scoreMethod: 'hybrid'|'keyword', possiblyRelated?: object[] }}
+ */
+function computeAnswerConfidence({ papers = [], claims = null, userMessage = '', prefs = null, allScoredPapers = null } = {}) {
+  const cfg = SCORING_CONFIG;
+  const rel = (p) => (Number.isFinite(Number(p?.relevance)) ? Number(p.relevance) : 0);
+  const used = (Array.isArray(papers) ? papers : []).filter(Boolean);
+  const pool = Array.isArray(allScoredPapers) && allScoredPapers.length > 0 ? allScoredPapers.filter(Boolean) : used;
+  const scoreMethod = [...used, ...pool].some((p) => p?.relevanceBreakdown?.scoreMethod === 'hybrid')
+    ? 'hybrid'
+    : 'keyword';
+  const top = (list) =>
+    [...list]
+      .sort((a, b) => rel(b) - rel(a))
+      .slice(0, 3)
+      .map((p) => roundScore(rel(p)));
+
+  // Condition 1: nothing retrieved at all
+  if (pool.length === 0 && used.length === 0) {
+    return { level: 'none', reasons: ['no_papers'], topScores: [], scoreMethod };
+  }
+
+  const usable = (used.length > 0 ? used : pool).filter((p) => rel(p) >= cfg.T_KEEP);
+
+  // Condition 2: papers found, but none reaches T_KEEP
+  if (usable.length === 0) {
+    const possiblyRelated = [...pool]
+      .sort((a, b) => rel(b) - rel(a))
+      .slice(0, 3)
+      .map((p) => ({
+        title: p.title || 'Untitled paper',
+        paperLink: p.paperLink || p.doi || p.id || '',
+        relevance: roundScore(rel(p)),
+      }));
+    return { level: 'none', reasons: ['all_below_threshold'], topScores: top(pool), scoreMethod, possiblyRelated };
+  }
+
+  const strong = usable.filter((p) => rel(p) >= cfg.T_STRONG);
+  const topUsable = top(usable);
+  const top3Mean = topUsable.reduce((sum, v) => sum + v, 0) / topUsable.length;
+  let level = strong.length >= 2 && top3Mean >= cfg.T_STRONG ? 'high' : usable.length >= 2 ? 'medium' : 'low';
+  const reasons = [];
+  const lower = (reason, max) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+    level = capConfidence(level, max);
+  };
+
+  // Condition 3: only one usable paper, or no strong paper
+  if (usable.length === 1) lower('few_relevant_papers', 'low');
+  if (strong.length === 0) lower('no_strong_papers', 'low');
+
+  // Condition 6: only titles (no abstracts) for every paper used
+  if (usable.every((p) => !paperHasAbstract(p))) lower('titles_only', 'low');
+
+  const answerClaims = Array.isArray(claims) ? claims.filter((c) => c && c.label !== 'related_paper') : [];
+
+  // Condition 7 (best effort): the question asks for a number, the sources show none
+  if (NUMBER_QUESTION_RE.test(String(userMessage || ''))) {
+    const quotes = answerClaims.flatMap((c) => (c.evidence || []).map((e) => String(e.quote || '')));
+    const texts = quotes.length > 0 ? quotes : usable.map((p) => String(p.abstract || ''));
+    if (!texts.some((t) => /\d/.test(t))) lower('number_not_reported', 'low');
+  }
+
+  // Condition 8 (best effort): a year range was asked for and no used paper is in it
+  const minYear = detectRequestedMinYear(userMessage, prefs);
+  if (minYear && !usable.some((p) => Number(p.publicationYear) >= minYear)) lower('year_range_empty', 'low');
+
+  if (answerClaims.length > 0) {
+    // Condition 4: most claims are not backed by the papers
+    const unbacked = answerClaims.filter(
+      (c) => c.label === 'unverified_hypothesis' || c.evidenceState === 'unavailable'
+    ).length;
+    if (unbacked > answerClaims.length / 2) lower('mostly_unverified', 'low');
+    // Condition 5: the main claim has conflicting evidence
+    if (answerClaims[0].evidenceState === 'conflicting') lower('conflicting_evidence', 'medium');
+  }
+
+  return { level, reasons, topScores: topUsable, scoreMethod };
+}
+
+function buildNotSureReply(userMessage, language, possiblyRelated = []) {
+  const lang = detectLanguage(userMessage || '', language) === 'ar' ? 'ar' : 'en';
+  const msgs = GUARD_MESSAGES[lang];
+  const items = (possiblyRelated || []).slice(0, 3).map((p) => {
+    const title = String(p.title || 'Untitled paper').replace(/[\[\]]/g, '').replace(/\s+/g, ' ').trim();
+    const link = /^https?:\/\//i.test(p.paperLink || '') ? p.paperLink : '';
+    const score = Number.isFinite(p.relevance) ? ` (${lang === 'ar' ? 'درجة الصلة' : 'relevance'} ${p.relevance.toFixed(2)})` : '';
+    return `- ${link ? `[${title}](${link})` : title}${score}`;
+  });
+  const parts = [msgs.not_sure];
+  if (items.length > 0) parts.push(`**${msgs.not_sure_related}**\n${items.join('\n')}`);
+  parts.push(msgs.not_sure_suggestion);
+  return parts.join('\n\n');
 }
 
 function extractJson(text) {
@@ -931,6 +1653,11 @@ const GUARD_MESSAGES = {
       "This request is outside my scope. I'm an academic research assistant, so I can't write general-purpose programs or games. I can find research papers on a related topic, such as game design or software engineering, if that would help.",
     no_papers:
       "I couldn't find relevant papers in OpenAlex for this question, so I can't ground an answer in sources. Try rephrasing or narrowing the topic, or give me a different one and I'll search again.",
+    not_sure:
+      "I am not sure. I found some papers, but none of them is clearly relevant to your question, so I can't give an answer grounded in sources.",
+    not_sure_related: 'Possibly related, not verified:',
+    not_sure_suggestion:
+      'Try narrowing your question: name the specific method, population, dataset or outcome you care about, and I will search again.',
   },
   ar: {
     injection:
@@ -955,6 +1682,11 @@ const GUARD_MESSAGES = {
       'هذا الطلب خارج نطاقي. أنا مساعد بحث أكاديمي، لذلك لا أستطيع كتابة برامج أو ألعاب عامة. يمكنني البحث عن أوراق بحثية في موضوع ذي صلة، مثل تصميم الألعاب أو هندسة البرمجيات.',
     no_papers:
       'لم أجد أوراقاً بحثية ذات صلة في OpenAlex لهذا السؤال، لذلك لا أستطيع بناء إجابة موثقة بالمصادر. جرّب إعادة الصياغة أو تضييق الموضوع، أو أعطني موضوعاً آخر وسأبحث من جديد.',
+    not_sure:
+      'لست متأكدًا. وجدت بعض الأوراق، لكن لا يبدو أن أيًا منها مرتبط بسؤالك بوضوح، لذلك لا أستطيع تقديم إجابة موثقة بالمصادر.',
+    not_sure_related: 'قد تكون ذات صلة، لكن لم يتم التحقق منها:',
+    not_sure_suggestion:
+      'جرّب تضييق سؤالك: حدّد الطريقة أو الفئة أو مجموعة البيانات أو النتيجة التي تهمك، وسأبحث من جديد.',
   },
 };
 
@@ -1128,6 +1860,39 @@ function formatPreferencesPromptSection(userPreferences) {
   return `[User Research Preferences & Goals]:\n${JSON.stringify(details, null, 2)}\n\n`;
 }
 
+// ===== Persona / answer style (feature 1) ========================================
+// These rules change HOW the answer explains things. They never change grounding,
+// labels, guards or which sources may be used.
+const VALID_EXPERTISE_LEVELS = new Set(['beginner', 'intermediate', 'advanced']);
+
+const LEVEL_RULES = {
+  beginner:
+    'Guided profile (beginner): Define every technical term the first time you use it, in plain language. Keep paragraphs short. Use at most 3 bullet points. End with exactly one suggested next step.',
+  intermediate:
+    'Standard profile (intermediate): Use moderate technical depth. Remind the user to check each cited source before relying on it.',
+  advanced:
+    'Expert profile (advanced): Be concise and technical. Focus on methods, datasets, evaluation metrics and limitations.',
+};
+
+const SIMPLIFIED_READING_RULE =
+  'Simplified reading is on: do not use tables, and write short sentences (about 15 words or fewer).';
+
+function normalizeExpertiseLevel(level) {
+  const v = typeof level === 'string' ? level.trim().toLowerCase() : '';
+  return VALID_EXPERTISE_LEVELS.has(v) ? v : 'intermediate';
+}
+
+function formatAnswerStylePromptSection(userPreferences) {
+  const prefs = userPreferences && typeof userPreferences === 'object' ? userPreferences : {};
+  const level = normalizeExpertiseLevel(prefs.expertiseLevel);
+  const lines = [LEVEL_RULES[level]];
+  if (prefs.simplifiedReading === true) lines.push(SIMPLIFIED_READING_RULE);
+  lines.push(
+    'These style rules only change how you explain. They never change which sources you may cite, the claim labels, or any other instruction below.'
+  );
+  return `[Answer Style for This User]:\n${lines.join('\n')}\n\n`;
+}
+
 function formatRagMemoryPromptSection(ragResults) {
   if (!Array.isArray(ragResults) || ragResults.length === 0) return '';
   const items = ragResults.map((r) => ({
@@ -1161,11 +1926,11 @@ function formatGraphSummaryPromptSection(graphSummary) {
   )}\n\n`;
 }
 
-function buildPlanningPromptInstruction(isPlanning, resolvedLang) {
+function buildPlanningPromptInstruction(isPlanning, resolvedLang, itemNumber = 10) {
   if (!isPlanning) return '';
   if (resolvedLang === 'ar') {
     return (
-      '\n10. وضع التخطيط البحثي المستقبلي (Future Planning Mode): ' +
+      `\n${itemNumber}. وضع التخطيط البحثي المستقبلي (Future Planning Mode): ` +
       'قم بدمج الأدلة من الأوراق المحفوظة والمسترجعة فقط دون اختلاق أي مصادر خارجية، ونظم الإجابة بوضوح في أقسام تشمل: ' +
       '(أ) مقارنة المنهجيات والنتائج (Methodology Comparison)، ' +
       '(ب) الفجوات البحثية القائمة (Research Gaps)، و' +
@@ -1173,7 +1938,7 @@ function buildPlanningPromptInstruction(isPlanning, resolvedLang) {
     );
   }
   return (
-    '\n10. Future Research Planning Mode: ' +
+    `\n${itemNumber}. Future Research Planning Mode: ` +
     'Synthesize strictly across the provided saved and retrieved papers without inventing external sources. ' +
     'Structure the answer clearly into: ' +
     '(a) Methodology Comparison across the sources, ' +
@@ -1193,6 +1958,7 @@ function buildPrompt({
   ragResults = [],
   graphSummary = null,
   isPlanning = false,
+  answerConfidence = null,
 }) {
   const resolvedLang = detectLanguage(userMessage, language);
   const isGrounded = (papers && papers.length > 0) || (ragResults && ragResults.length > 0);
@@ -1221,6 +1987,7 @@ function buildPrompt({
           doi: p.doi,
           paperLink: p.paperLink,
           sourceOrigin: p.sourceOrigin || 'openalex',
+          ...(Number.isFinite(p.relevance) ? { relevance: p.relevance } : {}),
         })),
         null,
         2
@@ -1228,9 +1995,25 @@ function buildPrompt({
     : 'None';
 
   const preferencesSection = formatPreferencesPromptSection(userPreferences);
+  const answerStyleSection = formatAnswerStylePromptSection(userPreferences);
   const ragMemorySection = formatRagMemoryPromptSection(ragResults);
   const graphSummarySection = formatGraphSummaryPromptSection(graphSummary);
-  const planningInstruction = buildPlanningPromptInstruction(isPlanning, resolvedLang);
+  const weakEvidence = answerConfidence?.level === 'low';
+  const planningInstruction = buildPlanningPromptInstruction(isPlanning, resolvedLang, weakEvidence ? 13 : 12);
+  const weakEvidenceInstruction = weakEvidence
+    ? "\n12. Evidence is weak. Start your answer with 'I am not sure' (Arabic: 'لست متأكدًا') and say why in one sentence."
+    : '';
+  const claimLabelInstruction = `
+10. Give every claim exactly one "label":
+   - source_supported: stated directly in a provided paper's abstract; cite that paper in "evidence".
+   - ai_interpretation: your own synthesis or inference from the provided papers; cite the papers it draws on.
+   - ai_recommendation: advice or a suggested next step for the user, not a finding.
+   - unverified_hypothesis: plausible but not backed by any provided paper; use "evidence": [].
+11. In "evidence", list each provided paper that supports or contradicts the claim, with its "stance" ("supports" or "contradicts"). If two papers disagree on a claim, list both with their stance.${
+    resolvedLang === 'ar'
+      ? ' Write "text" in Arabic and add "textEn" with the same claim in English.'
+      : ''
+  }`;
 
   const sentenceLimit = detectSentenceLimit(userMessage);
   const sourceRule = isGrounded
@@ -1247,7 +2030,7 @@ Use clear and engaging Markdown formatting (headings, bullet points, bold key te
 
 ${trimmedSummary ? `[Previous Conversation Long-Term Summary]:\n${trimmedSummary}\n` : ''}
 ${historyText !== 'None' ? `[Recent Dialogue History (Last 5 Messages)]:\n${historyText}\n` : ''}
-${attachmentsContext ? `[User Attached Files & Documents]:\n${attachmentsContext}\n\n` : ''}${preferencesSection}${ragMemorySection}${graphSummarySection}[Retrieved Academic Papers from OpenAlex]:
+${attachmentsContext ? `[User Attached Files & Documents]:\n${attachmentsContext}\n\n` : ''}${preferencesSection}${answerStyleSection}${ragMemorySection}${graphSummarySection}[Retrieved Academic Papers from OpenAlex]:
 ${papersContext}
 
 [Current Student Question]:
@@ -1262,21 +2045,50 @@ Instructions:
 6. Do NOT write a summary of the conversation in the visible answer. The summary belongs only in the "updatedSummary" field of the metadata block (concise, max 10,000 tokens).
 7. If you must decline a request, say briefly what you cannot help with (name the specific action requested), do not mention unrelated harms, do not add citations or references, and do not comment on earlier messages.
 8. ${formatRule}
-9. At the very end of your response, output the metadata block formatted EXACTLY as shown below, as valid JSON between the markers <<<METADATA>>> and <<<END_METADATA>>>. Include at least one claim whenever papers were retrieved, and copy each paperId exactly from the retrieved papers.${planningInstruction}
+9. At the very end of your response, output the metadata block formatted EXACTLY as shown below, as valid JSON between the markers <<<METADATA>>> and <<<END_METADATA>>>. Include at least one claim whenever papers were retrieved, and copy each paperId exactly from the retrieved papers.${claimLabelInstruction}${weakEvidenceInstruction}${planningInstruction}
 <<<METADATA>>>
 {
     "updatedSummary": "A concise overwritten summary of the entire conversation so far",
     "claims": [
         {
-            "text": "A specific claim statement",
+            "text": "A specific claim statement",${resolvedLang === 'ar' ? '\n            "textEn": "The same claim in English",' : ''}
             "type": "empirical | theoretical | review",
-            "paperId": "Exact ID from provided papers"
+            "label": "source_supported | ai_interpretation | ai_recommendation | unverified_hypothesis",
+            "evidence": [{ "paperId": "Exact ID from provided papers", "stance": "supports | contradicts" }]
         }
     ]
 }
 <<<END_METADATA>>>`;
 
   return { prompt, resolvedLang, trimmedSummary, historyText, papersContext, isGrounded };
+}
+
+// Fallback claims come straight from each paper's abstract, so they are source-supported.
+// They carry the server-only marker so buildFinalClaims keeps that label. A paper with no
+// abstract only yields a "related paper" entry (there is nothing to support a claim).
+function buildFallbackSourceClaim(paper, idx, authorsStr, yearStr, isArabic) {
+  if (!paperHasAbstract(paper)) {
+    return {
+      text: isArabic
+        ? 'ورقة ذات صلة تم استرجاعها؛ لم يُستخرج منها ادعاء محدد.'
+        : 'Related paper retrieved; no specific claim extracted.',
+      type: 'related',
+      label: 'related_paper',
+      evidence: [{ paperId: paper.id, stance: 'supports' }],
+    };
+  }
+  const quote = extractKeyQuote(paper.abstract, paper.title);
+  const claim = {
+    text: isArabic
+      ? `تذكر دراسة "${paper.title}" (${authorsStr}${yearStr}): ${quote}`
+      : `"${paper.title}" (${authorsStr}${yearStr}) reports: ${quote}`,
+    textEn: `${quote}`,
+    type: 'empirical',
+    label: 'source_supported',
+    evidence: [{ paperId: paper.id, stance: 'supports' }],
+  };
+  claim[SERVER_SOURCE_CLAIM] = true;
+  return claim;
 }
 
 // Fallback academic synthesis directly from retrieved papers if LLM fails
@@ -1303,12 +2115,7 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
       if (p.doi) answer += `- **المعرف الرقمي (DOI)**: [${p.doi}](${p.paperLink})\n`;
       answer += `- **النتائج والأدلة**: ${abstractExcerpt}\n\n`;
 
-      claims.push({
-        text: `أكدت دراسة "${p.title}" (${authorsStr}${yearStr}) على أهمية وتطبيقات النتائج المتعلقة بهذا المجال.`,
-        type: 'empirical',
-        citationCheckStatus: getCitationCheckStatus(p),
-        evidence: [createEvidenceItem(p, idx)],
-      });
+      claims.push(buildFallbackSourceClaim(p, idx, authorsStr, yearStr, true));
     });
 
     answer += `### الخلاصة الأكاديمية والتوصيات\n`;
@@ -1332,12 +2139,7 @@ function synthesizeFromOpenAlex(papers, userMessage, language, isPrepayDepleted)
       if (p.doi) answer += `- **DOI / Link**: [${p.doi}](${p.paperLink})\n`;
       answer += `- **Core Findings & Evidence**: ${abstractExcerpt}\n\n`;
 
-      claims.push({
-        text: `Empirical findings in "${p.title}" (${authorsStr}${yearStr}) substantiate the methodology and domain outcomes.`,
-        type: 'empirical',
-        citationCheckStatus: getCitationCheckStatus(p),
-        evidence: [createEvidenceItem(p, idx)],
-      });
+      claims.push(buildFallbackSourceClaim(p, idx, authorsStr, yearStr, false));
     });
 
     answer += `### Research Summary & Next Steps\n`;
@@ -1373,6 +2175,7 @@ async function callGeminiStream(
     graphSummary = null,
     isPlanning = false,
     thinkingLevel = 'auto',
+    answerConfidence = null,
   },
   onChunk,
   onThought
@@ -1391,6 +2194,7 @@ async function callGeminiStream(
       ragResults,
       graphSummary,
       isPlanning,
+      answerConfidence,
     });
 
   let lastError = null;
@@ -1594,10 +2398,9 @@ async function callGeminiStream(
         }
       }
 
-      // If Gemini didn't return metadata claims, generate citation claims from retrieved OpenAlex papers
-      if ((!parsed.claims || parsed.claims.length === 0) && papers && papers.length > 0) {
-        parsed.claims = buildFinalClaims([], papers, userMessage, resolvedLang);
-      }
+      // Claims are grounded once, in the request handler (buildFinalClaims). Papers the
+      // model did not cite become "related paper" entries there.
+      if (!Array.isArray(parsed.claims)) parsed.claims = [];
 
       if (!parsed.updatedSummary) {
         parsed.updatedSummary =
@@ -1665,6 +2468,7 @@ async function callOpenRouterStream(
     graphSummary = null,
     isPlanning = false,
     thinkingLevel = 'auto',
+    answerConfidence = null,
   },
   onChunk,
   onThought
@@ -1702,6 +2506,7 @@ async function callOpenRouterStream(
       ragResults,
       graphSummary,
       isPlanning,
+      answerConfidence,
     });
 
   console.log(`Starting OpenRouter stream with model: ${modelToUse}...`);
@@ -1916,10 +2721,8 @@ async function callOpenRouterStream(
     }
   }
 
-  // If model didn't return metadata claims, generate citation claims from retrieved OpenAlex papers
-  if ((!parsed.claims || parsed.claims.length === 0) && papers && papers.length > 0) {
-    parsed.claims = buildFinalClaims([], papers, userMessage, resolvedLang);
-  }
+  // Claims are grounded once, in the request handler (buildFinalClaims).
+  if (!Array.isArray(parsed.claims)) parsed.claims = [];
 
   if (!parsed.updatedSummary) {
     parsed.updatedSummary =
@@ -2109,6 +2912,581 @@ function combineRagAndOpenAlexPapers(ragMappedPapers, openAlexPapers) {
   return combined;
 }
 
+// ===== Research brief builder (feature 2) =======================================
+
+const MAX_BRIEF_PAPERS = 30;
+const VALID_PAPER_TYPES = new Set(['research_brief', 'literature_review', 'proposal']);
+const BRIEF_SECTION_IDS = ['intro', 'lit_review', 'comparison', 'gaps', 'method'];
+const BRIEF_HEADINGS = {
+  en: {
+    intro: 'Introduction',
+    lit_review: 'Literature Review',
+    comparison: 'Comparison',
+    gaps: 'Research Gaps',
+    method: 'Suggested Methodology',
+  },
+  ar: {
+    intro: 'المقدمة',
+    lit_review: 'مراجعة الأدبيات',
+    comparison: 'المقارنة',
+    gaps: 'الفجوات البحثية',
+    method: 'المنهجية المقترحة',
+  },
+};
+const PAPER_TYPE_NAMES = {
+  en: { research_brief: 'Research brief', literature_review: 'Literature review', proposal: 'Research proposal' },
+  ar: { research_brief: 'ملخص بحثي', literature_review: 'مراجعة أدبيات', proposal: 'مقترح بحثي' },
+};
+
+function cleanText(value, maxLen = 500) {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, maxLen) : '';
+}
+
+/**
+ * Validate and trim the papers of a BriefRequest. Keys P1..Pn follow input order.
+ * @param {unknown[]} rawPapers
+ * @returns {object[]}
+ */
+function sanitizeBriefPapers(rawPapers) {
+  return (Array.isArray(rawPapers) ? rawPapers : [])
+    .filter((p) => p && typeof p === 'object' && !Array.isArray(p))
+    .map((p, i) => {
+      const authors = Array.isArray(p.authors)
+        ? p.authors.map((a) => cleanText(String(a ?? ''), 120)).filter(Boolean).slice(0, 50)
+        : typeof p.authors === 'string'
+        ? p.authors.split(/\s*[,;]\s*/).map((a) => cleanText(a, 120)).filter(Boolean).slice(0, 50)
+        : [];
+      const yearNum = Number(p.publicationYear ?? p.year);
+      return {
+        id: cleanText(String(p.id ?? ''), 300) || `paper-${i + 1}`,
+        key: `P${i + 1}`,
+        title: cleanText(p.title, 400) || 'Untitled paper',
+        authors,
+        publicationYear: Number.isFinite(yearNum) && yearNum >= 1000 && yearNum <= 2100 ? Math.trunc(yearNum) : null,
+        abstract: typeof p.abstract === 'string' ? p.abstract.replace(/\s+/g, ' ').trim().slice(0, 1500) : '',
+        doi: cleanText(p.doi, 200),
+        paperLink: cleanText(p.paperLink, 500),
+        journal: cleanText(p.journal, 200),
+        claimText: cleanText(p.savedFrom?.claimText, 400),
+      };
+    });
+}
+
+function splitAuthorName(name) {
+  const clean = cleanText(name, 120);
+  if (!clean) return { last: '', given: [] };
+  if (clean.includes(',')) {
+    const [last, rest] = clean.split(/\s*,\s*/, 2);
+    return { last, given: (rest || '').split(/\s+/).filter(Boolean) };
+  }
+  const parts = clean.split(/\s+/);
+  if (parts.length === 1) return { last: parts[0], given: [] };
+  return { last: parts[parts.length - 1], given: parts.slice(0, -1) };
+}
+
+function apaAuthor(name) {
+  const { last, given } = splitAuthorName(name);
+  if (!last) return '';
+  const initials = given.map((g) => `${g.charAt(0).toUpperCase()}.`).join(' ');
+  return initials ? `${last}, ${initials}` : last;
+}
+
+function doiUrl(doi) {
+  const clean = normalizePaperRef(doi);
+  return clean && /^10\./.test(clean) ? `https://doi.org/${clean}` : '';
+}
+
+function formatApaReference(paper) {
+  const names = paper.authors.map(apaAuthor).filter(Boolean);
+  let authorPart = '';
+  if (names.length === 1) authorPart = names[0];
+  else if (names.length === 2) authorPart = `${names[0]}, & ${names[1]}`;
+  else if (names.length > 2 && names.length <= 20) authorPart = `${names.slice(0, -1).join(', ')}, & ${names[names.length - 1]}`;
+  else if (names.length > 20) authorPart = `${names.slice(0, 19).join(', ')}, ... ${names[names.length - 1]}`;
+  const year = paper.publicationYear ? `(${paper.publicationYear})` : '(n.d.)';
+  const title = paper.title.replace(/[.\s]+$/, '');
+  const link = doiUrl(paper.doi) || (/^https?:\/\//i.test(paper.paperLink) ? paper.paperLink : '');
+  const head = authorPart ? `${authorPart} ${year}. ${title}.` : `${title}. ${year}.`;
+  return [head, paper.journal ? `${paper.journal.replace(/[.\s]+$/, '')}.` : '', link].filter(Boolean).join(' ');
+}
+
+function escapeBibtex(value) {
+  return String(value || '')
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/([{}&%$#_])/g, '\\$1')
+    .replace(/~/g, '\\textasciitilde{}')
+    .replace(/\^/g, '\\textasciicircum{}');
+}
+
+function formatBibtexEntry(paper) {
+  const doi = normalizePaperRef(paper.doi);
+  const url = doiUrl(paper.doi) || (/^https?:\/\//i.test(paper.paperLink) ? paper.paperLink : '');
+  const authors = paper.authors
+    .map((a) => {
+      const { last, given } = splitAuthorName(a);
+      return given.length ? `${last}, ${given.join(' ')}` : last;
+    })
+    .filter(Boolean)
+    .map(escapeBibtex)
+    .join(' and ');
+  const fields = [
+    ['title', `{${escapeBibtex(paper.title)}}`],
+    authors ? ['author', authors] : null,
+    paper.publicationYear ? ['year', String(paper.publicationYear)] : null,
+    paper.journal ? ['journal', escapeBibtex(paper.journal)] : null,
+    doi && /^10\./.test(doi) ? ['doi', escapeBibtex(doi)] : null,
+    url ? ['url', url.replace(/[{}]/g, '')] : null,
+  ].filter(Boolean);
+  const type = paper.journal ? 'article' : 'misc';
+  return `@${type}{${paper.key},\n${fields.map(([k, v]) => `  ${k} = {${v}}`).join(',\n')}\n}`;
+}
+
+/**
+ * References are built by the server from paper metadata (never by the model),
+ * so a reference can never be invented. Key P1..Pn follows input order.
+ * @param {object[]} papers sanitized brief papers
+ * @returns {Array<{ paperId: string, key: string, apa: string, bibtex: string }>}
+ */
+function buildBriefReferences(papers) {
+  return sanitizeBriefPapersIfNeeded(papers).map((p) => ({
+    paperId: p.id,
+    key: p.key,
+    apa: formatApaReference(p),
+    bibtex: formatBibtexEntry(p),
+  }));
+}
+
+function sanitizeBriefPapersIfNeeded(papers) {
+  const list = Array.isArray(papers) ? papers : [];
+  return list.every((p) => p && typeof p.key === 'string' && Array.isArray(p.authors))
+    ? list
+    : sanitizeBriefPapers(list);
+}
+
+function briefLang(language) {
+  return language === 'ar' ? 'ar' : 'en';
+}
+
+function shortAuthors(paper, lang) {
+  const names = paper.authors.map((a) => splitAuthorName(a).last).filter(Boolean);
+  if (names.length === 0) return lang === 'ar' ? 'مؤلفون غير مذكورين' : 'Unknown authors';
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return lang === 'ar' ? `${names[0]} و${names[1]}` : `${names[0]} & ${names[1]}`;
+  return lang === 'ar' ? `${names[0]} وآخرون` : `${names[0]} et al.`;
+}
+
+function firstSentences(text, count = 2, maxLen = 420) {
+  const sentences = splitAbstractSentences(text);
+  const joined = sentences.slice(0, count).join(' ');
+  return joined.length > maxLen ? `${joined.slice(0, maxLen - 3).trimEnd()}...` : joined;
+}
+
+function findSentence(text, re) {
+  const sentence = splitAbstractSentences(text).find((s) => re.test(s)) || '';
+  return sentence.length > 200 ? `${sentence.slice(0, 197).trimEnd()}...` : sentence;
+}
+
+/**
+ * Deterministic brief from the papers alone (no model). Used when no model key is
+ * configured or the model call / JSON parse fails.
+ */
+function buildTemplateBrief(rawPapers, { topic = '', researchQuestion = '', language = 'en', paperType = 'research_brief' } = {}) {
+  const lang = briefLang(language);
+  const type = VALID_PAPER_TYPES.has(paperType) ? paperType : 'research_brief';
+  const papers = sanitizeBriefPapersIfNeeded(rawPapers);
+  const H = BRIEF_HEADINGS[lang];
+  const topicText = cleanText(topic, 300) || cleanText(researchQuestion, 300) || (lang === 'ar' ? 'الموضوع المختار' : 'the selected topic');
+  const rq = cleanText(researchQuestion, 400);
+  const n = papers.length;
+  const range = n > 1 ? `[P1]–[P${n}]` : '[P1]';
+
+  const intro =
+    lang === 'ar'
+      ? `يتناول هذا ${PAPER_TYPE_NAMES.ar[type]} موضوع "${topicText}"${rq ? `، انطلاقًا من السؤال البحثي: "${rq}"` : ''}. يعتمد على ${n} ${n === 1 ? 'ورقة مختارة' : 'أوراق مختارة'} ${range}، ويلخصها من المستخلصات المتاحة فقط، لذلك يجب الرجوع إلى النص الكامل لكل ورقة قبل الاعتماد عليها.`
+      : `This ${PAPER_TYPE_NAMES.en[type].toLowerCase()} looks at ${topicText}${rq ? `, guided by the research question: "${rq}"` : ''}. It draws on ${n} selected paper${n === 1 ? '' : 's'} ${range} and summarizes them from their abstracts only, so check each paper's full text before relying on it.`;
+
+  const litParagraphs = papers.map((p) => {
+    const who = `${shortAuthors(p, lang)} (${p.publicationYear || (lang === 'ar' ? 'بدون تاريخ' : 'n.d.')})`;
+    if (paperHasAbstract(p)) {
+      return {
+        text:
+          lang === 'ar'
+            ? `${who} [${p.key}]، "${p.title}": ${firstSentences(p.abstract)}`
+            : `${who} [${p.key}], "${p.title}": ${firstSentences(p.abstract)}`,
+        label: 'source_supported',
+        paperIds: [p.id],
+      };
+    }
+    return {
+      text:
+        lang === 'ar'
+          ? `${who} [${p.key}]، "${p.title}": لا يتوفر مستخلص لهذه الورقة، لذلك لم يمكن تلخيصها. افتح الورقة للتحقق من محتواها.`
+          : `${who} [${p.key}], "${p.title}": no abstract is available, so this paper could not be summarized. Open the paper to check its content.`,
+      label: 'ai_interpretation',
+      paperIds: [p.id],
+    };
+  });
+
+  const dash = '—';
+  const methodRe = /\b(we propose|we present|we develop|we introduce|we use|using|based on|method|approach|framework|model|this (?:study|paper|work))\b/i;
+  const findingRe = /\b(results?|show|shows|showed|found|find|achiev|outperform|improv|conclud|demonstrat|reveal|indicat|suggest)/i;
+  const table = {
+    columns: lang === 'ar' ? ['الورقة', 'السنة', 'المنهج/التركيز', 'النتيجة الرئيسية'] : ['Paper', 'Year', 'Method/Focus', 'Key finding'],
+    rows: papers.map((p) => [
+      `[${p.key}] ${p.title.length > 80 ? `${p.title.slice(0, 77).trimEnd()}...` : p.title}`,
+      p.publicationYear ? String(p.publicationYear) : dash,
+      findSentence(p.abstract, methodRe) || dash,
+      findSentence(p.abstract, findingRe) || dash,
+    ]),
+  };
+
+  const gaps =
+    lang === 'ar'
+      ? `هذه الفجوات غير مثبتة في الأوراق، وهي أسئلة مفتوحة تحتاج إلى تحقق: (1) هل تصمد النتائج المذكورة في ${range} على بيانات أو ظروف غير التي دُرست؟ (2) كيف تقارن هذه الطرق ببعضها تحت تقييم موحد؟ (3) ما القيود التي تذكرها النصوص الكاملة، بما أن هذه المراجعة اعتمدت على المستخلصات فقط؟`
+      : `These gaps are not established by the papers; they are open questions to check: (1) whether the results reported in ${range} hold on data or settings beyond those studied; (2) how the approaches compare under one common evaluation; (3) what limitations the full texts report, since only abstracts were reviewed here.`;
+  const method =
+    lang === 'ar'
+      ? `نقطة بداية مقترحة: صُغ سؤالًا بحثيًا محددًا حول "${topicText}"، واختر مجموعة بيانات مناسبة، وأعد تنفيذ أقوى طريقة مرجعية من الأوراق المختارة، وقيّم النتائج بنفس المقاييس التي تذكرها. راجع النص الكامل لكل ورقة قبل اعتماد منهجها.`
+      : `Suggested starting point: state a precise research question on ${topicText}, choose a suitable dataset, reproduce the strongest baseline among the selected papers, and evaluate it with the same metrics they report. Check each paper's full text before adopting its method.`;
+
+  return {
+    title:
+      lang === 'ar'
+        ? `${PAPER_TYPE_NAMES.ar[type]}: ${topicText}`
+        : `${PAPER_TYPE_NAMES.en[type]}: ${topicText}`,
+    paperType: type,
+    language: lang,
+    sections: [
+      { id: 'intro', heading: H.intro, paragraphs: [{ text: intro, label: 'ai_interpretation', paperIds: [] }] },
+      { id: 'lit_review', heading: H.lit_review, paragraphs: litParagraphs },
+      {
+        id: 'comparison',
+        heading: H.comparison,
+        paragraphs: [
+          {
+            text:
+              lang === 'ar'
+                ? 'خلايا الجدول مأخوذة من مستخلص كل ورقة؛ والشرطة (—) تعني أن المستخلص لا يذكر ذلك.'
+                : "Table cells are taken from each paper's abstract; a dash (—) means the abstract does not state it.",
+            label: 'ai_interpretation',
+            paperIds: [],
+          },
+        ],
+        table,
+      },
+      { id: 'gaps', heading: H.gaps, paragraphs: [{ text: gaps, label: 'unverified_hypothesis', paperIds: [] }] },
+      { id: 'method', heading: H.method, paragraphs: [{ text: method, label: 'ai_recommendation', paperIds: [] }] },
+    ],
+    references: buildBriefReferences(papers),
+    generatedBy: 'template',
+  };
+}
+
+/**
+ * Apply the server rules to a model-written brief:
+ * labels normalized; gaps -> unverified_hypothesis; method -> ai_recommendation;
+ * paperIds and [Pn] markers that are not in the input are removed; missing sections are
+ * filled from the template; references are always rebuilt from metadata.
+ * Throws when the model output has no usable sections (caller falls back to template).
+ */
+function normalizeBrief(raw, rawPapers, { topic = '', researchQuestion = '', language = 'en', paperType = 'research_brief' } = {}) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sections) || raw.sections.length === 0) {
+    throw new Error('Brief JSON has no sections');
+  }
+  const lang = briefLang(language);
+  const type = VALID_PAPER_TYPES.has(paperType) ? paperType : 'research_brief';
+  const papers = sanitizeBriefPapersIfNeeded(rawPapers);
+  const template = buildTemplateBrief(papers, { topic, researchQuestion, language: lang, paperType: type });
+
+  const idByKey = new Map(papers.map((p) => [p.key.toLowerCase(), p.id]));
+  const knownIds = new Map(papers.map((p) => [normalizePaperRef(p.id), p.id]));
+  const resolveRef = (ref) => {
+    const norm = normalizePaperRef(ref);
+    if (!norm) return null;
+    return idByKey.get(norm) || knownIds.get(norm) || null;
+  };
+  const paperById = new Map(papers.map((p) => [p.id, p]));
+
+  const cleanCitations = (text) =>
+    text.replace(/\[((?:P\d+)(?:\s*[,;]\s*P\d+)*)\]/gi, (_m, inner) => {
+      const valid = inner
+        .split(/\s*[,;]\s*/)
+        .map((k) => k.toUpperCase())
+        .filter((k) => idByKey.has(k.toLowerCase()));
+      return valid.length ? `[${valid.join(', ')}]` : '';
+    });
+
+  const normalizeParagraph = (para, sectionId) => {
+    const rawText = typeof para === 'string' ? para : para?.text;
+    let text = typeof rawText === 'string' ? rawText.trim().slice(0, 4000) : '';
+    if (!text) return null;
+    text = cleanCitations(text).replace(/[ \t]{2,}/g, ' ').trim();
+    const ids = new Set();
+    for (const ref of Array.isArray(para?.paperIds) ? para.paperIds : []) {
+      const id = resolveRef(ref);
+      if (id) ids.add(id);
+    }
+    for (const m of text.matchAll(/P(\d+)/g)) {
+      const id = idByKey.get(`p${m[1]}`);
+      if (id && new RegExp(`\\[[^\\]]*\\bP${m[1]}\\b[^\\]]*\\]`).test(text)) ids.add(id);
+    }
+    const paperIds = [...ids];
+    let label;
+    if (sectionId === 'gaps') label = 'unverified_hypothesis';
+    else if (sectionId === 'method') label = 'ai_recommendation';
+    else {
+      const canonical = canonicalLabel(para?.label);
+      label = VALID_LABELS.has(canonical) ? canonical : 'source_supported';
+      if (paperIds.length === 0) {
+        // Nothing cited: it cannot be source-supported.
+        if (label === 'source_supported') label = 'unverified_hypothesis';
+      } else if (label === 'source_supported') {
+        // Same rule as claims: the cited abstracts must actually contain the paragraph's content.
+        const sourceTokens = contentTokenSet(
+          paperIds.map((id) => `${paperById.get(id)?.title || ''} ${paperById.get(id)?.abstract || ''}`).join(' ')
+        );
+        const paraTokens = contentTokenSet(text);
+        let overlap = 0;
+        for (const tok of paraTokens) if (sourceTokens.has(tok)) overlap += 1;
+        const support = paraTokens.size ? overlap / paraTokens.size : 0;
+        if (support < SCORING_CONFIG.T_SUPPORT) label = 'ai_interpretation';
+      }
+    }
+    return { text, label, paperIds };
+  };
+
+  const normalizeTable = (table) => {
+    if (!table || typeof table !== 'object' || !Array.isArray(table.columns) || !Array.isArray(table.rows)) return null;
+    const columns = table.columns.map((c) => cleanText(String(c ?? ''), 80)).filter(Boolean).slice(0, 8);
+    if (columns.length === 0) return null;
+    const rows = table.rows
+      .filter(Array.isArray)
+      .slice(0, MAX_BRIEF_PAPERS)
+      .map((row) => {
+        const cells = row.slice(0, columns.length).map((c) => cleanCitations(cleanText(String(c ?? ''), 300)));
+        while (cells.length < columns.length) cells.push('—');
+        return cells;
+      });
+    return rows.length ? { columns, rows } : null;
+  };
+
+  const rawById = new Map();
+  for (const section of raw.sections) {
+    if (!section || typeof section !== 'object') continue;
+    const id = canonicalLabel(section.id);
+    if (BRIEF_SECTION_IDS.includes(id) && !rawById.has(id)) rawById.set(id, section);
+  }
+  if (rawById.size === 0) throw new Error('Brief JSON has no known section ids');
+
+  const sections = BRIEF_SECTION_IDS.map((id) => {
+    const fallback = template.sections.find((s) => s.id === id);
+    const section = rawById.get(id);
+    if (!section) return fallback;
+    const paragraphs = (Array.isArray(section.paragraphs) ? section.paragraphs : [])
+      .slice(0, 40)
+      .map((p) => normalizeParagraph(p, id))
+      .filter(Boolean);
+    const table = id === 'comparison' ? normalizeTable(section.table) || fallback.table : normalizeTable(section.table);
+    if (paragraphs.length === 0 && !table) return fallback;
+    const out = {
+      id,
+      heading: cleanText(section.heading, 120) || BRIEF_HEADINGS[lang][id],
+      paragraphs,
+    };
+    if (table) out.table = table;
+    return out;
+  });
+
+  return {
+    title: cleanText(raw.title, 200) || template.title,
+    paperType: type,
+    language: lang,
+    sections,
+    references: buildBriefReferences(papers),
+    generatedBy: 'model',
+  };
+}
+
+function buildBriefPrompt(papers, { topic, researchQuestion, language, paperType, expertiseLevel }) {
+  const lang = briefLang(language);
+  const type = VALID_PAPER_TYPES.has(paperType) ? paperType : 'research_brief';
+  const typeGuidance = {
+    research_brief: 'A short research brief: 1 paragraph per section except the literature review.',
+    literature_review: 'A literature review: the literature review section is the main part, grouped by theme.',
+    proposal: 'A research proposal: give the research gaps and the suggested methodology the most detail.',
+  }[type];
+  const papersJson = JSON.stringify(
+    papers.map((p) => ({
+      key: p.key,
+      paperId: p.id,
+      title: p.title,
+      authors: p.authors.slice(0, 6),
+      year: p.publicationYear,
+      journal: p.journal || undefined,
+      abstract: p.abstract ? p.abstract.slice(0, 900) : '(no abstract available)',
+      savedClaim: p.claimText || undefined,
+    })),
+    null,
+    2
+  );
+  return `You are ResearchHub, an academic writing assistant. Draft a structured ${PAPER_TYPE_NAMES.en[type].toLowerCase()} in ${lang === 'ar' ? 'Arabic' : 'English'}.
+
+Topic: ${cleanText(topic, 300) || '(not given)'}
+Research question: ${cleanText(researchQuestion, 400) || '(not given)'}
+Style: ${LEVEL_RULES[normalizeExpertiseLevel(expertiseLevel)]}
+Document type: ${typeGuidance}
+
+Selected papers (the ONLY sources you may use):
+${papersJson}
+
+Rules:
+1. Use only the papers above. Never invent papers, authors, results or numbers. If an abstract is missing, do not describe that paper's findings.
+2. Cite papers in the text with their keys in square brackets, for example [P1] or [P2, P3], and list the cited paperIds (or keys) in "paperIds".
+3. Give each paragraph one "label": source_supported (stated in a cited abstract), ai_interpretation (your synthesis across papers), ai_recommendation (advice or a next step), unverified_hypothesis (not backed by the papers).
+4. "gaps" paragraphs are unverified_hypothesis; "method" paragraphs are ai_recommendation.
+5. The "comparison" section has a table with columns "Paper", "Year", "Method/Focus", "Key finding" and one row per paper; write "—" when the abstract does not say.
+6. Do not write a reference list; the server builds it from the metadata.
+7. Output ONLY valid JSON, no Markdown fences, in exactly this shape:
+{
+  "title": "...",
+  "sections": [
+    { "id": "intro", "heading": "...", "paragraphs": [{ "text": "... [P1] ...", "label": "source_supported", "paperIds": ["P1"] }] },
+    { "id": "lit_review", "heading": "...", "paragraphs": [] },
+    { "id": "comparison", "heading": "...", "paragraphs": [], "table": { "columns": ["Paper", "Year", "Method/Focus", "Key finding"], "rows": [["[P1] ...", "2024", "...", "..."]] } },
+    { "id": "gaps", "heading": "...", "paragraphs": [] },
+    { "id": "method", "heading": "...", "paragraphs": [] }
+  ]
+}`;
+}
+
+function resolveModelProvider(requestedModel, customApiKey) {
+  const model = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  const key = typeof customApiKey === 'string' ? customApiKey.trim() : '';
+  const wantsOpenRouter =
+    (model && (model.includes('/') || model.includes(':free') || model.startsWith('openrouter'))) ||
+    /^sk-or-/i.test(key);
+  if (wantsOpenRouter) {
+    const orKey = key || OPENROUTER_API_KEY;
+    return orKey ? { provider: 'openrouter', key: orKey, model: model.includes('/') || model.includes(':free') ? model : 'openrouter/free' } : null;
+  }
+  const geminiKey = key || GEMINI_API_KEY;
+  if (geminiKey) return { provider: 'gemini', key: geminiKey, model: /^gemini/i.test(model) ? model : 'gemini-2.5-flash' };
+  if (OPENROUTER_API_KEY) return { provider: 'openrouter', key: OPENROUTER_API_KEY, model: 'openrouter/free' };
+  return null;
+}
+
+/**
+ * Non-streaming model call that returns the raw text (used by /api/brief).
+ * Throws on any failure; the caller falls back to the template brief.
+ */
+async function callModelText(prompt, { requestedModel, customApiKey, timeoutMs = 45000 } = {}) {
+  const target = resolveModelProvider(requestedModel, customApiKey);
+  if (!target) {
+    const err = new Error('No model API key configured');
+    err.code = 'NO_MODEL_KEY';
+    throw err;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    if (target.provider === 'gemini') {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${target.model}:generateContent?key=${encodeURIComponent(target.key)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': target.key },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.3 },
+        }),
+      });
+      if (!res.ok) throw new Error(`Gemini error ${res.status}`);
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      return parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+    }
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${target.key}`,
+        'HTTP-Referer': 'http://localhost:3000',
+        'X-Title': 'Proof Point Research Hub',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: target.model,
+        stream: false,
+        messages: [
+          { role: 'system', content: 'You write structured academic drafts as strict JSON and cite only the papers you are given.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!res.ok) throw new Error(`OpenRouter error ${res.status}`);
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    return typeof content === 'string' ? content : '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseBriefJson(text) {
+  if (!text || typeof text !== 'string') return null;
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  const candidate = fenced ? fenced[1] : text;
+  try {
+    return JSON.parse(candidate.trim());
+  } catch {
+    const first = candidate.indexOf('{');
+    const last = candidate.lastIndexOf('}');
+    if (first === -1 || last <= first) return null;
+    try {
+      return JSON.parse(candidate.slice(first, last + 1));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Build a ResearchBrief for a BriefRequest. Never throws for model problems.
+ * @returns {Promise<{ status: number, body: object }>}
+ */
+async function generateResearchBrief(body) {
+  const rawPapers = Array.isArray(body?.papers) ? body.papers : null;
+  if (!rawPapers || rawPapers.length === 0) {
+    return { status: 400, body: { error: 'papers must be a non-empty array' } };
+  }
+  if (rawPapers.length > MAX_BRIEF_PAPERS) {
+    return { status: 400, body: { error: `At most ${MAX_BRIEF_PAPERS} papers are allowed` } };
+  }
+  const papers = sanitizeBriefPapers(rawPapers);
+  if (papers.length === 0) {
+    return { status: 400, body: { error: 'papers must contain paper objects' } };
+  }
+  const options = {
+    topic: cleanText(body.topic, 300),
+    researchQuestion: cleanText(body.researchQuestion, 400),
+    language: briefLang(body.language),
+    paperType: VALID_PAPER_TYPES.has(body.paperType) ? body.paperType : 'research_brief',
+    expertiseLevel: normalizeExpertiseLevel(body.expertiseLevel),
+  };
+
+  try {
+    const prompt = buildBriefPrompt(papers, options);
+    const text = await callModelText(prompt, { requestedModel: body.model, customApiKey: body.apiKey });
+    const parsed = parseBriefJson(text);
+    return { status: 200, body: normalizeBrief(parsed, papers, options) };
+  } catch (err) {
+    console.warn(`[BRIEF] Using template brief: ${err?.message || err}`);
+    return { status: 200, body: buildTemplateBrief(papers, options) };
+  }
+}
+
+const VALID_FEEDBACK_REASONS = new Set(['not_relevant', 'wrong_citation', 'too_complex', 'too_simple', 'other']);
+
 async function handleRequest(req, res) {
   // Enable CORS
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -2145,6 +3523,8 @@ async function handleRequest(req, res) {
           ask: '/api/chat/ask',
           askStream: '/api/chat/ask-stream',
           ragIndex: '/api/rag/index',
+          brief: '/api/brief',
+          feedback: '/api/feedback',
         },
         providers: {
           gemini: !!GEMINI_API_KEY,
@@ -2246,6 +3626,55 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // Research brief builder (feature 2)
+  if (req.method === 'POST' && (pathname === '/api/brief' || pathname === '/brief')) {
+    const rawBody = await readRequestBody(req);
+    let parsedBody;
+    try {
+      parsedBody = JSON.parse(rawBody || '{}');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
+    }
+    if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
+    }
+    const result = await generateResearchBrief(parsedBody);
+    res.writeHead(result.status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result.body));
+    return;
+  }
+
+  // Answer feedback (feature 6): anonymous counts only, no message text or personal data
+  if (req.method === 'POST' && (pathname === '/api/feedback' || pathname === '/feedback')) {
+    const rawBody = await readRequestBody(req);
+    let parsedBody;
+    try {
+      parsedBody = JSON.parse(rawBody || '{}');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+      return;
+    }
+    const rating = parsedBody?.rating === 'up' || parsedBody?.rating === 'down' ? parsedBody.rating : null;
+    const reason = VALID_FEEDBACK_REASONS.has(parsedBody?.reason) ? parsedBody.reason : null;
+    const flaggedCount = Array.isArray(parsedBody?.flaggedPaperIds)
+      ? Math.min(parsedBody.flaggedPaperIds.length, 100)
+      : 0;
+    if (!rating && !reason && flaggedCount === 0) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'rating, reason or flaggedPaperIds is required' }));
+      return;
+    }
+    console.log(`[FEEDBACK] ${JSON.stringify({ rating, reason, flaggedCount })}`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
   // Ask Streaming or Standard Endpoint
   if (
     req.method === 'POST' &&
@@ -2256,8 +3685,11 @@ async function handleRequest(req, res) {
   ) {
     const processBody = async (body) => {
       let papers = [];
+      let scoredCandidates = [];
+      let answerConfidence = null;
       let userMessage = '';
       let language = 'auto';
+      let userPreferencesForConfidence = null;
       const reqAbortController = new AbortController();
       try {
         let parsedBody = {};
@@ -2279,8 +3711,10 @@ async function handleRequest(req, res) {
           ragPapers,
           mode,
           thinkingLevel: rawThinkingLevel,
+          excludedPaperIds,
         } = parsedBody;
         const thinkingLevel = normalizeThinkingLevel(rawThinkingLevel);
+        userPreferencesForConfidence = userPreferences || null;
         if (!userMessage && (!attachments || attachments.length === 0)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'userMessage or attachments is required' }));
@@ -2311,7 +3745,7 @@ async function handleRequest(req, res) {
         }
 
         // ---- Guardrails: reply with a fixed message, no retrieval and no model call ----
-        const sendFixedReply = (text) => {
+        const sendFixedReply = (text, extra = {}) => {
           const tokens = Math.round(text.length / 3.6);
           res.write(`data: ${JSON.stringify({ type: 'chunk', text })}\n\n`);
           res.write(
@@ -2321,6 +3755,7 @@ async function handleRequest(req, res) {
               claims: [],
               updatedSummary: chatSummary || '',
               usage: { promptTokens: 0, completionTokens: tokens, thinkingTokens: 0, totalTokens: tokens },
+              ...(extra && typeof extra === 'object' ? extra : {}),
             })}\n\n`
           );
           res.end();
@@ -2405,27 +3840,70 @@ async function handleRequest(req, res) {
 
         if (reqAbortController.signal.aborted) return;
 
+        const ragMappedPapers = mapRagResultsToPapers(ragResults, rawRagList);
+        const combinedPapers = combineRagAndOpenAlexPapers(ragMappedPapers, openAlexPapers);
+
+        // Feature 9: absolute relevance for every candidate (RAG papers included, same formula),
+        // then drop papers the user flagged, drop everything below T_KEEP, keep the top K.
+        const scoredPapers =
+          combinedPapers.length > 0
+            ? await scorePapers(userMessage, combinedPapers, effectiveGeminiKey)
+            : [];
+        if (reqAbortController.signal.aborted) return;
+        const selection = selectPapersForPrompt(scoredPapers, {
+          excludedPaperIds,
+          topK: planningRequested ? SCORING_CONFIG.TOP_K_PLANNING : SCORING_CONFIG.TOP_K,
+        });
+        scoredCandidates = selection.candidates;
+        papers = selection.kept;
+        console.log(
+          `Relevance scoring: ${scoredPapers.length} candidates, ${selection.excludedCount} excluded by feedback, ${papers.length} kept (>= ${SCORING_CONFIG.T_KEEP}). Scores: ${selection.candidates
+            .slice(0, 8)
+            .map((p) => `${p.relevance}(${p.relevanceBreakdown?.scoreMethod})`)
+            .join(', ')}`
+        );
+
         // First message of a chat, nothing retrieved: say so instead of answering from memory
         const hasContext = Boolean(chatSummary) || (Array.isArray(recentHistory) && recentHistory.length > 0);
-        if (
-          !isConversational &&
-          openAlexPapers.length === 0 &&
-          ragResults.length === 0 &&
-          attachments.length === 0 &&
-          !hasContext
-        ) {
+        const canGuardEmptyEvidence = !isConversational && attachments.length === 0 && !hasContext;
+        if (canGuardEmptyEvidence && scoredCandidates.length === 0) {
           console.log(`[GUARD] no_papers reply for query: "${userMessage}"`);
-          sendFixedReply(guardMessage('no_papers', userMessage, language));
+          sendFixedReply(guardMessage('no_papers', userMessage, language), {
+            answerConfidence: { level: 'none', reasons: ['no_papers'], topScores: [] },
+          });
           return;
         }
 
-        const ragMappedPapers = mapRagResultsToPapers(ragResults, rawRagList);
-        papers = combineRagAndOpenAlexPapers(ragMappedPapers, openAlexPapers);
+        answerConfidence = isConversational
+          ? null
+          : computeAnswerConfidence({
+              papers,
+              claims: null,
+              userMessage,
+              prefs: userPreferences,
+              allScoredPapers: scoredCandidates,
+            });
+
+        // Feature 8, condition 2: papers were found, but none is relevant enough
+        if (canGuardEmptyEvidence && papers.length === 0) {
+          console.log(`[GUARD] not_sure reply for query: "${userMessage}"`);
+          sendFixedReply(
+            buildNotSureReply(userMessage, language, answerConfidence?.possiblyRelated || []),
+            { answerConfidence }
+          );
+          return;
+        }
 
         // Send paper count event if papers retrieved
         if (papers.length > 0) {
-          res.write(`data: ${JSON.stringify({ type: 'papers', count: papers.length })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({ type: 'papers', count: papers.length, retrieved: scoredCandidates.length })}\n\n`
+          );
         }
+
+        // Saved papers that were flagged or fell below T_KEEP must not reach the prompt either.
+        const keptPaperIds = new Set(papers.map((p) => p.id));
+        const promptRagResults = ragResults.filter((r) => keptPaperIds.has(r?.paper?.id));
 
         const streamPayload = {
           userMessage,
@@ -2437,10 +3915,11 @@ async function handleRequest(req, res) {
           signal: reqAbortController.signal,
           attachments,
           userPreferences,
-          ragResults,
+          ragResults: promptRagResults,
           graphSummary: ragGraphSummary,
           isPlanning: planningRequested,
           thinkingLevel,
+          answerConfidence,
         };
 
         // Determine provider (OpenRouter or Google Gemini)
@@ -2517,13 +3996,23 @@ async function handleRequest(req, res) {
           emitChunk(generated.answer);
         }
 
-        // Ground and map claims against OpenAlex retrieved papers
+        // Ground and map claims against the retrieved papers (labels and states decided here)
         const finalClaims = buildFinalClaims(
           generated?.claims,
           papers,
           userMessage,
           language
         );
+        // Feature 8, conditions 4-6: recompute with the final claims
+        const finalConfidence = answerConfidence
+          ? computeAnswerConfidence({
+              papers,
+              claims: finalClaims,
+              userMessage,
+              prefs: userPreferences,
+              allScoredPapers: scoredCandidates,
+            })
+          : undefined;
 
         // Send completion event
         if (!res.destroyed && !res.writableEnded) {
@@ -2535,6 +4024,7 @@ async function handleRequest(req, res) {
               updatedSummary: generated.updatedSummary || '',
               thought: generated.thought,
               usage: generated.usage,
+              answerConfidence: finalConfidence,
             })}\n\n`
           );
           res.end();
@@ -2602,6 +4092,13 @@ async function handleRequest(req, res) {
           }
 
           const fallbackClaims = buildFinalClaims(fallback.claims, papers, userMessage, language);
+          const fallbackConfidence = computeAnswerConfidence({
+            papers,
+            claims: fallbackClaims,
+            userMessage,
+            prefs: userPreferencesForConfidence,
+            allScoredPapers: scoredCandidates,
+          });
           if (!res.destroyed && !res.writableEnded) {
             res.write(
               `data: ${JSON.stringify({
@@ -2609,6 +4106,7 @@ async function handleRequest(req, res) {
                 answer: fallback.answer,
                 claims: fallbackClaims,
                 updatedSummary: fallback.updatedSummary,
+                answerConfidence: fallbackConfidence,
                 usage: {
                   promptTokens: Math.round(userMessage.length / 3.6) + 210,
                   completionTokens: Math.round(fallback.answer.length / 3.6),
@@ -2666,6 +4164,27 @@ export {
   buildFinalClaims,
   buildPrompt,
   searchOpenAlex,
+  fetchOpenAlexSingle,
+  SCORING_CONFIG,
+  extractQueryTerms,
+  selectPapersForPrompt,
+  clearScoringCache,
+  createEvidenceItem,
+  selectSupportingSentence,
+  normalizeClaimLabel,
+  computeClaimEvidenceState,
+  computeAnswerConfidence,
+  buildNotSureReply,
+  GUARD_MESSAGES,
+  LEVEL_RULES,
+  normalizeExpertiseLevel,
+  formatAnswerStylePromptSection,
+  synthesizeFromOpenAlex,
+  buildBriefReferences,
+  normalizeBrief,
+  buildTemplateBrief,
+  buildBriefPrompt,
+  generateResearchBrief,
   normalizeThinkingLevel,
   buildGeminiThinkingConfig,
   buildOpenRouterReasoning,

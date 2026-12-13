@@ -287,17 +287,30 @@ test('POST /api/chat/ask in mode: "planning" with ragPapers when OpenAlex return
     assert.equal(doneEvent.claims.length, 2);
 
     const firstClaim = doneEvent.claims[0];
-    assert.equal(firstClaim.citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
+    // Updated (features 3/4/9): the status no longer says "verified" because only the abstract
+    // was matched, never the full text.
+    assert.equal(
+      firstClaim.citationCheckStatus,
+      'Paper and abstract found in your saved papers (not checked against full text).'
+    );
     assert.equal(firstClaim.evidence[0].sourceOrigin, 'rag_memory');
     assert.equal(firstClaim.evidence[0].paperLink, 'https://example.org/papers/cnn-plant');
     assert.equal(firstClaim.evidence[0].oaUrl, 'https://example.org/oa/cnn-plant.pdf');
     assert.equal(firstClaim.evidence[0].journal, 'AgriAI Journal');
+    assert.equal(firstClaim.evidence[0].evidenceStatus, 'available');
+    assert.equal(firstClaim.evidence[0].quoteLocation, 'Abstract');
+    assert.ok(typeof firstClaim.evidence[0].relevance === 'number');
+    assert.equal(firstClaim.evidence[0].retrievalScore, firstClaim.evidence[0].relevance);
+    assert.equal(firstClaim.evidence[0].relevanceBreakdown.scoreMethod, 'keyword');
+    // The uncited saved paper is listed as a related paper, not as a source-supported claim
+    assert.equal(doneEvent.claims[1].label, 'related_paper');
+    assert.ok(doneEvent.answerConfidence && typeof doneEvent.answerConfidence.level === 'string');
 
-    // Zero latency overhead: embedContent must NOT be called when no saved paper has embeddings
-    assert.equal(
-      fetchedUrls.some((u) => u.includes(':embedContent')),
-      false
-    );
+    // RAG retrieval itself still never embeds when no saved paper has an embedding.
+    // Updated (feature 9): relevance scoring now tries ONE query embedding; it fails here
+    // (the mock rejects it), so scoring falls back to keyword match without embedding each paper.
+    assert.equal(fetchedUrls.filter((u) => u.includes(':embedContent')).length, 1);
+    assert.equal(fetchedUrls.some((u) => u.includes(':batchEmbedContents')), false);
 
     const promptText = capturedGeminiBody.contents[0].parts.map((p) => p.text).join('\n');
     assert.ok(promptText.includes('[User Research Preferences & Goals]'));
@@ -397,26 +410,30 @@ test('POST /api/chat/ask with userPreferences passes publication_year filter to 
       openAlexUrls[0].includes('filter=publication_year:>=2022'),
       `Expected publication_year filter in OpenAlex URL, got: ${openAlexUrls[0]}`
     );
+    // Feature 9: 20 candidates per query, and relevance_score requested for logging only
+    assert.ok(openAlexUrls[0].includes('per-page=20'));
+    assert.ok(openAlexUrls[0].includes('relevance_score'));
 
     const events = parseSseEvents(res.rawBody);
     const papersEvent = events.find((e) => e.type === 'papers');
-    // 1 RAG paper + 2 unique OpenAlex papers (shared paper deduplicated) = 3
-    assert.equal(papersEvent.count, 3);
+    // 1 RAG paper + 2 unique OpenAlex papers (shared paper deduplicated) = 3 candidates.
+    // Updated (feature 9): candidates are now filtered by an absolute relevance threshold
+    // (keyword-only here because the embedding call is rejected by the mock).
+    // "Legacy Virtualization Survey" matches no query term and "Vision Transformer Benchmarks
+    // for Leaf Diagnosis" matches only "benchmarks" (1 of 3 terms), so both fall below T_KEEP.
+    assert.equal(papersEvent.retrieved, 3);
+    assert.equal(papersEvent.count, 1);
 
     const doneEvent = events.find((e) => e.type === 'done');
     const claimIds = doneEvent.claims.map((c) => c.evidence[0].paperId);
     assert.equal(claimIds[0], 'https://openalex.org/W_SHARED');
     assert.equal(doneEvent.claims[0].evidence[0].sourceOrigin, 'rag_memory');
-
-    // Between the two OpenAlex-only papers, W_PREFERRED (transformer) must outrank W_EXCLUDED (virtualization)
-    const prefIdx = claimIds.indexOf('https://openalex.org/W_PREFERRED');
-    const exclIdx = claimIds.indexOf('https://openalex.org/W_EXCLUDED');
-    assert.ok(prefIdx > 0 && exclIdx > prefIdx);
-    assert.equal(doneEvent.claims[prefIdx].evidence[0].sourceOrigin, 'openalex');
-    assert.equal(
-      doneEvent.claims[prefIdx].citationCheckStatus,
-      'Paper and abstract found; verified in OpenAlex corpus.'
-    );
+    assert.equal(claimIds.includes('https://openalex.org/W_EXCLUDED'), false);
+    assert.equal(claimIds.includes('https://openalex.org/W_PREFERRED'), false);
+    assert.ok(doneEvent.claims[0].evidence[0].relevance >= 0.4);
+    // One usable paper only: the answer must be flagged as low confidence
+    assert.equal(doneEvent.answerConfidence.level, 'low');
+    assert.ok(doneEvent.answerConfidence.reasons.includes('few_relevant_papers'));
   });
 });
 
@@ -529,7 +546,14 @@ test('Exported helpers (buildPrompt, buildFinalClaims, searchOpenAlex) handle EN
     'en'
   );
   assert.equal(claims.length, 1);
-  assert.equal(claims[0].citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
+  // Updated (features 3/4): a paper with no claim is a "related paper", and a paper without
+  // an abstract is reported as title-only instead of "verified".
+  assert.equal(claims[0].label, 'related_paper');
+  assert.equal(claims[0].evidenceState, 'incomplete');
+  assert.equal(
+    claims[0].citationCheckStatus,
+    'Paper found in your saved papers; no abstract available (title only, not checked against full text).'
+  );
   assert.equal(claims[0].evidence[0].sourceOrigin, 'rag_memory');
 
   globalThis.fetch = async (url) => {
@@ -582,8 +606,15 @@ test('POST /api/chat/ask falls back to RAG literature synthesis when LLM fails a
     assert.ok(done.answer.includes('verified peer-reviewed literature'));
     assert.ok(!done.answer.includes('RAG Memory'));
     assert.equal(done.claims.length, 1);
-    assert.equal(done.claims[0].citationCheckStatus, 'Paper and abstract found; verified in academic corpus.');
+    // Updated (features 3/4/8): fallback claims come straight from the abstract, so they are
+    // source-supported; the status text no longer claims full-text verification.
+    assert.equal(
+      done.claims[0].citationCheckStatus,
+      'Paper and abstract found in your saved papers (not checked against full text).'
+    );
+    assert.equal(done.claims[0].label, 'source_supported');
     assert.equal(done.claims[0].evidence[0].sourceOrigin, 'rag_memory');
+    assert.ok(done.answerConfidence && typeof done.answerConfidence.level === 'string');
 
     // 2. enableRagMemory: false skips RAG papers and triggers no_papers when OpenAlex is empty
     const disabledRes = await httpCall(baseUrl, 'POST', '/api/chat/ask', {
