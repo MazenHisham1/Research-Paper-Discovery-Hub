@@ -58,7 +58,11 @@ import remarkGfm from 'remark-gfm';
 import type {
   AIModelInfo,
   ChatMessage,
+  ClaimResponse,
   Conversation,
+  EvidenceResponse,
+  ExpertiseLevel,
+  MessageFeedback,
   AppSettings,
   RagMode,
   RagPaper,
@@ -72,6 +76,7 @@ import {
   getModelThinkingCapabilities,
   indexRagPaper,
   RateLimitError,
+  sendFeedback,
 } from './services/api';
 import {
   evidenceToRagPaper,
@@ -89,6 +94,11 @@ import { VoiceRecorder } from './components/VoiceRecorder';
 import { ThinkingProcess } from './components/ThinkingProcess';
 import { TokenUsageBar } from './components/TokenUsageBar';
 import { LibrarianModal } from './components/LibrarianModal';
+import ReadingListDrawer from './components/ReadingListDrawer';
+import PaperBuilder from './components/PaperBuilder';
+import { ConfidenceBanner } from './components/ConfidenceBanner';
+import { FeedbackButtons } from './components/FeedbackButtons';
+import { OnboardingTour, isOnboardingDone } from './components/OnboardingTour';
 import './App.css';
 
 const { Text } = Typography;
@@ -163,6 +173,20 @@ const TOPIC_DISCS = [
   { key: 'food', label: 'AgriTech', icon: <ExperimentOutlined /> },
 ];
 
+// One-click sample question used on the welcome screen and by the onboarding tour.
+const SAMPLE_QUERY = {
+  en: 'How does deep learning help detect plant diseases from leaf images?',
+  ar: 'كيف يساعد التعلم العميق في اكتشاف أمراض النبات من صور الأوراق؟',
+};
+
+// Keywords (English and Arabic) that place a conversation under a topic disc.
+const TOPIC_KEYWORDS: Record<string, RegExp> = {
+  ai: /\b(ai|artificial intelligence|machine learning|deep learning|neural|llm|language model|transformer|nlp|computer vision|reinforcement)\b|ذكاء اصطناعي|تعلم الآلة|التعلم العميق|شبكات عصبية/i,
+  bio: /\b(bio\w*|medic\w*|clinic\w*|disease|cancer|gene\w*|protein|drug|patient|health|vaccine)\b|طب|مرض|سرطان|جين|دواء|صحة|مريض/i,
+  neuro: /\b(neuro\w*|brain|cognit\w*|alzheimer|parkinson|eeg|fmri|memory|psychiatr\w*)\b|الدماغ|المخ|أعصاب|عصبي|الزهايمر/i,
+  food: /\b(agri\w*|crop|plant|soil|farm\w*|food|irrigat\w*|harvest|wheat|rice|livestock)\b|زراع|محصول|نبات|تربة|غذاء|ري|قمح/i,
+};
+
 function formatTimestamp(ts: number): string {
   const d = new Date(ts);
   const now = new Date();
@@ -170,6 +194,21 @@ function formatTimestamp(ts: number): string {
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
   }
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+// Plain text for sidebar titles and previews: no markdown symbols or leaked metadata.
+function cleanTitleText(text: string): string {
+  return cleanDisplayMarkdown(text || '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`{1,3}/g, '')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/(\*\*|__|\*|_|~~)(?=\S)([\s\S]*?\S)\1/g, '$2')
+    .replace(/\*\*|__/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function cleanDisplayMarkdown(text: string): string {
@@ -320,10 +359,45 @@ export const App: React.FC = () => {
     loadUserPreferences()
   );
   const ragPapersRef = useRef<RagPaper[]>([]);
+  const [ragPapers, setRagPapers] = useState<RagPaper[]>([]);
 
   const applyRagPapers = useCallback((papers: RagPaper[]) => {
     ragPapersRef.current = papers;
+    setRagPapers(papers);
   }, []);
+
+  const savedPapers = useMemo(() => ragPapers.filter((p) => p.saved), [ragPapers]);
+  const [readingListOpen, setReadingListOpen] = useState(false);
+  const [paperBuilderOpen, setPaperBuilderOpen] = useState(false);
+  const [builderPapers, setBuilderPapers] = useState<RagPaper[]>([]);
+  const [tourOpen, setTourOpen] = useState(false);
+  // Show the onboarding tour once, on the first visit.
+  useEffect(() => {
+    if (isOnboardingDone()) return;
+    const timer = window.setTimeout(() => setTourOpen(true), 800);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Papers the user flagged as not supporting a claim: kept out of auto-save and
+  // sent to the server so the next answers skip them.
+  const [flaggedPaperIds, setFlaggedPaperIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('pp_flagged_papers_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const flaggedPaperIdsRef = useRef<string[]>(flaggedPaperIds);
+  useEffect(() => {
+    flaggedPaperIdsRef.current = flaggedPaperIds;
+    try {
+      localStorage.setItem('pp_flagged_papers_v1', JSON.stringify(flaggedPaperIds));
+    } catch {
+      // storage full or blocked: flags stay for this session only
+    }
+  }, [flaggedPaperIds]);
 
   useEffect(() => {
     let mounted = true;
@@ -511,6 +585,19 @@ export const App: React.FC = () => {
   // Scroll to bottom when messages change or as each new word streams in
   const currentConversation = conversations.find((c) => c.id === activeKey) || conversations[0];
   const messages = currentConversation?.messages || [];
+  const latestAssistantId = [...messages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && !m.loading && !m.isStreaming && !m.error)?.id;
+  // Language for an answer's labels: follow the setting, or the answer's own script
+  // when the setting is "auto" so Arabic answers get Arabic labels.
+  const answerLang = (msg: ChatMessage): 'en' | 'ar' =>
+    settings.language === 'ar'
+      ? 'ar'
+      : settings.language === 'en'
+      ? 'en'
+      : /[\u0600-\u06FF]/.test(msg.content || '')
+      ? 'ar'
+      : 'en';
   const lastMsg = messages[messages.length - 1];
   const lastMsgContent = lastMsg?.content || '';
   const lastMsgThought = lastMsg?.thought || '';
@@ -1070,10 +1157,18 @@ export const App: React.FC = () => {
           ragPapers: ragPapersRef.current,
           mode,
           thinkingLevel: effectiveThinkingLevel,
+          excludedPaperIds: flaggedPaperIdsRef.current,
         }
       );
 
-      if (response.claims && response.claims.length > 0) {
+      // Background search memory (separate from the user's reading list). The user
+      // can switch it off in Settings; flagged papers are never remembered.
+      if (
+        userPreferences.autoSaveToRag !== false &&
+        response.claims &&
+        response.claims.length > 0
+      ) {
+        const flagged = new Set(flaggedPaperIdsRef.current);
         const existingIds = new Set(ragPapersRef.current.map((p) => p.id));
         const seenBatchIds = new Set<string>();
         const newPapers: RagPaper[] = [];
@@ -1082,6 +1177,7 @@ export const App: React.FC = () => {
             if (ev.sourceOrigin === 'rag_memory') continue;
             if (!ev.paperLink && !ev.paperTitle) continue;
             const ragPaper = evidenceToRagPaper(ev, resolvedText);
+            if (flagged.has(ragPaper.id)) continue;
             if (!existingIds.has(ragPaper.id) && !seenBatchIds.has(ragPaper.id)) {
               seenBatchIds.add(ragPaper.id);
               newPapers.push(ragPaper);
@@ -1137,6 +1233,8 @@ export const App: React.FC = () => {
                     thinkingDuration: response.thinkingDuration,
                     usage: response.usage,
                     claims: response.claims,
+                    answerConfidence: response.answerConfidence,
+                    question: resolvedText,
                     loading: false,
                     isStreaming: false,
                   };
@@ -1226,6 +1324,147 @@ export const App: React.FC = () => {
     }
   };
 
+  const paperIdOf = useCallback((ev: EvidenceResponse) => evidenceToRagPaper(ev).id, []);
+
+  const savedPaperIds = useMemo(() => new Set(savedPapers.map((p) => p.id)), [savedPapers]);
+  const flaggedSet = useMemo(() => new Set(flaggedPaperIds), [flaggedPaperIds]);
+
+  const isPaperSaved = useCallback(
+    (ev: EvidenceResponse) => savedPaperIds.has(paperIdOf(ev)),
+    [savedPaperIds, paperIdOf]
+  );
+  const isPaperFlagged = useCallback(
+    (ev: EvidenceResponse) => flaggedSet.has(paperIdOf(ev)),
+    [flaggedSet, paperIdOf]
+  );
+
+  const updateMessage = useCallback(
+    (messageId: string, patch: Partial<ChatMessage>) => {
+      setConversations((prev) =>
+        prev.map((conv) =>
+          conv.messages.some((m) => m.id === messageId)
+            ? {
+                ...conv,
+                messages: conv.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
+              }
+            : conv
+        )
+      );
+    },
+    []
+  );
+
+  // Save / unsave a cited paper on the user's reading list (feature 7).
+  const handleSavePaper = useCallback(
+    async (msg: ChatMessage, ev: EvidenceResponse, claim: ClaimResponse) => {
+      const isAr = settings.language === 'ar';
+      const id = paperIdOf(ev);
+      try {
+        if (savedPaperIds.has(id)) {
+          applyRagPapers(await updateRagPaper(id, { saved: false }));
+          message.info(isAr ? 'أُزيلت من قائمة القراءة' : 'Removed from your reading list');
+          setSrAnnouncement('Paper removed from reading list.');
+          return;
+        }
+        const base = evidenceToRagPaper(ev, msg.question);
+        const relevance = typeof ev.relevance === 'number' ? ev.relevance : undefined;
+        const paper: RagPaper = {
+          ...base,
+          saved: true,
+          status: 'to_read',
+          relevance,
+          savedFrom: {
+            conversationId: activeKey,
+            claimText: claim.text,
+            question: msg.question,
+          },
+        };
+        applyRagPapers(await saveRagPapersBulk([paper]));
+        message.success(isAr ? 'حُفظت في قائمة القراءة' : 'Saved to your reading list');
+        setSrAnnouncement('Paper saved to reading list.');
+      } catch {
+        message.error(isAr ? 'تعذر حفظ الورقة' : 'Could not save this paper');
+      }
+    },
+    [settings.language, paperIdOf, savedPaperIds, applyRagPapers, activeKey]
+  );
+
+  // Flag a paper that does not support a claim (feature 6). Flagged papers are
+  // skipped in the next answers and never auto-saved to search memory.
+  const handleFlagPaper = useCallback(
+    (msg: ChatMessage, ev: EvidenceResponse) => {
+      const isAr = settings.language === 'ar';
+      const id = paperIdOf(ev);
+      const wasFlagged = flaggedSet.has(id);
+      setFlaggedPaperIds((prev) =>
+        wasFlagged ? prev.filter((x) => x !== id) : [...prev.filter((x) => x !== id), id].slice(-200)
+      );
+      const prevFlags = msg.feedback?.flaggedPaperIds || [];
+      const nextFlags = wasFlagged ? prevFlags.filter((x) => x !== id) : [...new Set([...prevFlags, id])];
+      const nextFeedback = {
+        ...msg.feedback,
+        flaggedPaperIds: nextFlags,
+        at: Date.now(),
+      };
+      updateMessage(msg.id, { feedback: nextFeedback });
+      if (!wasFlagged) {
+        void sendFeedback(
+          settings.backendUrl,
+          { ...nextFeedback, reason: 'wrong_citation' },
+          settings.useMockMode
+        );
+        if (ragPapersRef.current.some((p) => p.id === id)) {
+          void updateRagPaper(id, { flagged: true }).then(applyRagPapers).catch(() => undefined);
+        }
+      }
+      message.info(
+        wasFlagged
+          ? isAr
+            ? 'أُلغيت الإشارة'
+            : 'Flag removed'
+          : isAr
+          ? 'شكرًا، لن أستخدم هذه الورقة في إجاباتك القادمة'
+          : 'Thanks, I will leave this paper out of your next answers'
+      );
+    },
+    [settings.language, settings.backendUrl, settings.useMockMode, paperIdOf, flaggedSet, updateMessage, applyRagPapers]
+  );
+
+  const handleMessageFeedback = useCallback(
+    (msg: ChatMessage, feedback: MessageFeedback) => {
+      updateMessage(msg.id, { feedback });
+      if (feedback.rating) {
+        void sendFeedback(settings.backendUrl, feedback, settings.useMockMode);
+      }
+    },
+    [updateMessage, settings.backendUrl, settings.useMockMode]
+  );
+
+  const handleSwitchProfile = useCallback(
+    (level: ExpertiseLevel) => {
+      const next = { ...userPreferences, expertiseLevel: level };
+      saveUserPreferences(next);
+      setUserPreferences(next);
+      const names: Record<ExpertiseLevel, string> = {
+        beginner: settings.language === 'ar' ? 'مبسّط' : 'Guided',
+        intermediate: settings.language === 'ar' ? 'عادي' : 'Standard',
+        advanced: settings.language === 'ar' ? 'متخصص' : 'Expert',
+      };
+      message.success(
+        settings.language === 'ar'
+          ? `تم التحويل إلى ملف القراءة: ${names[level]}`
+          : `Reading profile switched to ${names[level]}`
+      );
+    },
+    [userPreferences, settings.language]
+  );
+
+  const profileLabel = (() => {
+    const level = userPreferences.expertiseLevel || 'intermediate';
+    if (isArabic) return level === 'beginner' ? 'مبسّط' : level === 'advanced' ? 'متخصص' : 'عادي';
+    return level === 'beginner' ? 'Guided' : level === 'advanced' ? 'Expert' : 'Standard';
+  })();
+
   const handleCopy = (text: string) => {
     navigator.clipboard.writeText(text);
     message.success('Copied to clipboard');
@@ -1235,6 +1474,11 @@ export const App: React.FC = () => {
   // Filter conversations
   const filteredConversations = conversations.filter((c) => {
     if (filterTab === 'starred' && !c.isStarred) return false;
+    if (selectedTopic !== 'all' && TOPIC_KEYWORDS[selectedTopic]) {
+      const re = TOPIC_KEYWORDS[selectedTopic];
+      const haystack = [c.title, c.summary || '', ...c.messages.filter((m) => m.role === 'user').map((m) => m.content)].join(' ');
+      if (!re.test(haystack)) return false;
+    }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       const matchTitle = c.title.toLowerCase().includes(q);
@@ -1422,6 +1666,20 @@ export const App: React.FC = () => {
                   >
                     ★ Starred
                   </button>
+                  <button
+                    id="reading-list-btn"
+                    type="button"
+                    className="filter-capsule-btn"
+                    onClick={() => setReadingListOpen(true)}
+                    aria-haspopup="dialog"
+                    aria-label={
+                      isArabic
+                        ? `قائمة القراءة، ${savedPapers.length} ورقة`
+                        : `Reading list, ${savedPapers.length} saved paper${savedPapers.length === 1 ? '' : 's'}`
+                    }
+                  >
+                    {isArabic ? 'قائمة القراءة' : 'Reading list'} ({savedPapers.length})
+                  </button>
                 </div>
 
                   {/* Search Bar */}
@@ -1456,10 +1714,9 @@ export const App: React.FC = () => {
                     {filteredConversations.map((c) => {
                       const isActive = c.id === activeKey;
                       const lastMsg = c.messages[c.messages.length - 1];
-                      const snippet = lastMsg
-                        ? lastMsg.content.slice(0, 48) + (lastMsg.content.length > 48 ? '...' : '')
-                        : c.summary
-                        ? c.summary.slice(0, 48)
+                      const snippetSource = cleanTitleText(lastMsg ? lastMsg.content : c.summary || '');
+                      const snippet = snippetSource
+                        ? snippetSource.slice(0, 48) + (snippetSource.length > 48 ? '...' : '')
                         : 'New research discussion';
                       const timeStr = formatTimestamp(c.updatedAt);
 
@@ -1487,11 +1744,11 @@ export const App: React.FC = () => {
                           </div>
                           <div className="conv-details">
                             <div className="conv-title-row">
-                              <span className="conv-title">{c.title}</span>
+                              <span className="conv-title" dir="auto">{cleanTitleText(c.title)}</span>
                               <span className="conv-time">{timeStr}</span>
                             </div>
                             <div className="conv-snippet-row">
-                              <span className="conv-snippet">{snippet}</span>
+                              <span className="conv-snippet" dir="auto">{snippet}</span>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                                 <span className="conv-status-tick" title="Retrieved & Grounded">
                                   <CheckOutlined style={{ fontSize: 11 }} />
@@ -1636,6 +1893,7 @@ export const App: React.FC = () => {
 
                   {/* Talk to Librarian Button */}
                   <Button
+                    id="librarian-btn"
                     type="default"
                     icon={<TeamOutlined style={{ color: '#FFFFFF' }} />}
                     onClick={() => setLibrarianModalOpen(true)}
@@ -1652,6 +1910,31 @@ export const App: React.FC = () => {
                   >
                     <span className="hide-on-mobile">{isArabic ? 'تحدث مع أمين المكتبة' : 'Talk to Librarian'}</span>
                   </Button>
+
+                  {/* Reading profile chip: shows the active profile and opens Settings */}
+                  <Tooltip title={isArabic ? 'غيّر ملف القراءة من الإعدادات' : 'Change your reading profile in Settings'}>
+                    <Button
+                      id="profile-chip"
+                      type="default"
+                      onClick={() => setSettingsOpen(true)}
+                      className="header-pill-btn"
+                      aria-label={
+                        isArabic
+                          ? `ملف القراءة: ${profileLabel}. افتح الإعدادات لتغييره`
+                          : `Reading profile: ${profileLabel}. Open settings to change it`
+                      }
+                      style={{
+                        background: 'rgba(255, 255, 255, 0.18)',
+                        borderColor: 'rgba(255, 255, 255, 0.35)',
+                        color: '#FFFFFF',
+                        fontWeight: 600,
+                        borderRadius: 9999,
+                        padding: '4px 12px',
+                      }}
+                    >
+                      {profileLabel}
+                    </Button>
+                  </Tooltip>
                 </Space>
 
                 <Space align="center" wrap size={6}>
@@ -1743,6 +2026,18 @@ export const App: React.FC = () => {
                               : 'Answers are synthesized from peer-reviewed literature. Every empirical claim is tied to primary citations with transparent confidence metrics.'}
                           </span>
                         </Space>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'center', margin: '4px 0 14px' }}>
+                        <Button
+                          id="sample-query-btn"
+                          type="primary"
+                          icon={<RocketOutlined />}
+                          onClick={() => handleSend(SAMPLE_QUERY[isArabic ? 'ar' : 'en'])}
+                          style={{ borderRadius: 9999 }}
+                        >
+                          {isArabic ? 'جرّب سؤالًا تجريبيًا' : 'Try a sample question'}
+                        </Button>
                       </div>
 
                       <div className="recommendations-section">
@@ -1952,8 +2247,39 @@ export const App: React.FC = () => {
                                     )}
                                   </div>
                                 )}
+                                {msg.role === 'assistant' &&
+                                  msg.answerConfidence &&
+                                  !msg.loading &&
+                                  !msg.isStreaming && (
+                                    <ConfidenceBanner
+                                      confidence={msg.answerConfidence}
+                                      language={answerLang(msg)}
+                                      anchorId={msg.id === latestAssistantId ? 'confidence-banner' : undefined}
+                                      onShowEvidence={
+                                        msg.claims && msg.claims.length > 0
+                                          ? () => {
+                                              const el = document.getElementById(`evidence-trigger-${msg.id}-0`);
+                                              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                              (el as HTMLElement | null)?.focus({ preventScroll: true });
+                                            }
+                                          : undefined
+                                      }
+                                      onNarrowQuestion={() => {
+                                        const base = msg.question || '';
+                                        setInputText(
+                                          base
+                                            ? `${base} ${answerLang(msg) === 'ar' ? '(حدد: المجال، السنوات، أو نوع الدراسة)' : '(add a field, years, or study type)'}`
+                                            : ''
+                                        );
+                                        requestAnimationFrame(() => {
+                                          const input = document.querySelector<HTMLTextAreaElement>('#chat-input textarea');
+                                          input?.focus();
+                                        });
+                                      }}
+                                    />
+                                  )}
                                 {msg.content && (
-                                  <div className="markdown-content">
+                                  <div className="markdown-content" dir="auto">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkGfm]}
                                       components={{
@@ -1968,7 +2294,17 @@ export const App: React.FC = () => {
                                   </div>
                                 )}
                                 {msg.claims && msg.claims.length > 0 && (
-                                  <EvidenceView claims={msg.claims} language={settings.language} />
+                                  <EvidenceView
+                                    claims={msg.claims}
+                                    language={answerLang(msg)}
+                                    messageId={msg.id}
+                                    expertiseLevel={userPreferences.expertiseLevel}
+                                    isPaperSaved={isPaperSaved}
+                                    onSavePaper={(ev, claim) => void handleSavePaper(msg, ev, claim)}
+                                    isPaperFlagged={isPaperFlagged}
+                                    onFlagPaper={(ev) => handleFlagPaper(msg, ev)}
+                                    tourAnchors={msg.id === latestAssistantId}
+                                  />
                                 )}
                                 {msg.usage && !msg.loading && !msg.isStreaming && (
                                   <TokenUsageBar usage={msg.usage} language={settings.language} />
@@ -2010,6 +2346,13 @@ export const App: React.FC = () => {
                                     aria-label="Regenerate answer from last user query"
                                   />
                                 </Tooltip>
+                                <FeedbackButtons
+                                  language={answerLang(msg)}
+                                  feedback={msg.feedback}
+                                  expertiseLevel={userPreferences.expertiseLevel}
+                                  onChange={(fb) => handleMessageFeedback(msg, fb)}
+                                  onSwitchProfile={handleSwitchProfile}
+                                />
                               </Space>
                             ) : msg.role === 'user' ? (
                               <div
@@ -2244,6 +2587,7 @@ export const App: React.FC = () => {
                       </div>
                     )}
 
+                    <div id="chat-input">
                     <Sender
                       loading={loading}
                       onCancel={handleCancelRequest}
@@ -2383,6 +2727,7 @@ export const App: React.FC = () => {
                           : 'Ask an academic research question or click microphone to speak...'
                       }
                     />
+                    </div>
                   </div>
                   <div className="chat-disclaimer">
                     {isArabic
@@ -2404,6 +2749,59 @@ export const App: React.FC = () => {
                 saveUserPreferences(nextPrefs);
                 setUserPreferences(nextPrefs);
               }}
+              onRestartTour={() => {
+                setSettingsOpen(false);
+                setTourOpen(true);
+              }}
+            />
+
+            {/* Saved reading list (feature 7) */}
+            <ReadingListDrawer
+              open={readingListOpen}
+              onClose={() => setReadingListOpen(false)}
+              language={isArabic ? 'ar' : 'en'}
+              isDarkMode={settings.isDarkMode}
+              papers={ragPapers}
+              onUpdate={(id, patch) => updateRagPaper(id, patch).then(applyRagPapers)}
+              onRemove={(id) => updateRagPaper(id, { saved: false }).then(applyRagPapers)}
+              onBuildPaper={(selected) => {
+                setBuilderPapers(selected);
+                setReadingListOpen(false);
+                setPaperBuilderOpen(true);
+              }}
+            />
+
+            {/* Research paper builder (feature 2) */}
+            <PaperBuilder
+              open={paperBuilderOpen}
+              onClose={() => setPaperBuilderOpen(false)}
+              language={isArabic ? 'ar' : 'en'}
+              isDarkMode={settings.isDarkMode}
+              papers={builderPapers}
+              backendUrl={settings.backendUrl}
+              useMockMode={settings.useMockMode}
+              expertiseLevel={userPreferences.expertiseLevel}
+              model={
+                settings.provider === 'gemini'
+                  ? settings.geminiModel || 'gemini-2.5-flash'
+                  : settings.openRouterModel || settings.selectedModel || 'openrouter/free'
+              }
+              apiKey={settings.customApiKey || settings.openRouterApiKey}
+            />
+
+            {/* First-run onboarding tour (feature 5) */}
+            <OnboardingTour
+              open={tourOpen}
+              onClose={() => setTourOpen(false)}
+              language={isArabic ? 'ar' : 'en'}
+              expertiseLevel={userPreferences.expertiseLevel || 'intermediate'}
+              onChooseProfile={(level) => {
+                const next = { ...userPreferences, expertiseLevel: level };
+                saveUserPreferences(next);
+                setUserPreferences(next);
+              }}
+              onChooseLanguage={(lang) => setSettings((prev) => ({ ...prev, language: lang }))}
+              onRunSample={() => handleSend(SAMPLE_QUERY[isArabic ? 'ar' : 'en'])}
             />
 
             {/* Librarian & Faculty Advisor Consultation Modal (Feature 8) */}
