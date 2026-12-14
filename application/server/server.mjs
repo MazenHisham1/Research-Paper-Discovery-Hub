@@ -1000,7 +1000,8 @@ function normalizePaperRef(value) {
     .toLowerCase()
     .replace(/^https?:\/\/(?:www\.)?openalex\.org\//, '')
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//, '')
-    .replace(/^doi:\s*/, '');
+    .replace(/^doi:\s*/, '')
+    .replace(/^openalex:\s*/, '');
 }
 
 /**

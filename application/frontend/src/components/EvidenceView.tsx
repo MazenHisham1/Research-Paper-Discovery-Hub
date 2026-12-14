@@ -1,6 +1,10 @@
 import React, { useState, useRef } from 'react';
-import { Tag, Typography } from 'antd';
+import { Tag, Typography, Tooltip } from 'antd';
 import {
+  StarOutlined,
+  StarFilled,
+  FlagOutlined,
+  FlagFilled,
   BookOutlined,
   LinkOutlined,
   InfoCircleOutlined,
@@ -9,14 +13,144 @@ import {
   FileSearchOutlined,
   FilePdfOutlined,
 } from '@ant-design/icons';
-import type { ClaimResponse, EvidenceResponse } from '../types';
+import type {
+  ClaimEvidenceState,
+  ClaimLabel,
+  ClaimResponse,
+  EvidenceResponse,
+  ExpertiseLevel,
+} from '../types';
+import { LABEL_META, LEGEND_LABELS } from '../utils/paperExport';
 
 const { Text } = Typography;
 
 export interface EvidenceViewProps {
   claims: ClaimResponse[];
   language?: 'auto' | 'en' | 'ar';
+  /** Unique per message so element ids never repeat across messages. */
+  messageId?: string;
+  expertiseLevel?: ExpertiseLevel;
+  /** Paper ids (as sent by the server) that are on the reading list. */
+  isPaperSaved?: (ev: EvidenceResponse) => boolean;
+  onSavePaper?: (ev: EvidenceResponse, claim: ClaimResponse) => void;
+  flaggedPaperIds?: string[];
+  /** Preferred over flaggedPaperIds when ids are normalized by the caller. */
+  isPaperFlagged?: (ev: EvidenceResponse) => boolean;
+  onFlagPaper?: (ev: EvidenceResponse, claim: ClaimResponse) => void;
+  /** Adds stable ids used by the onboarding tour (only on the newest answer). */
+  tourAnchors?: boolean;
 }
+
+const LABEL_STYLE: Record<ClaimLabel, { bg: string; fg: string; border: string; icon: string }> = {
+  // Text colors chosen for >= 4.5:1 contrast on their backgrounds.
+  source_supported: { bg: '#E8F5E9', fg: '#1B5E20', border: '#A5D6A7', icon: '✓' },
+  ai_interpretation: { bg: '#FFF8E1', fg: '#7A4F01', border: '#FFE082', icon: '≈' },
+  ai_recommendation: { bg: '#E3F2FD', fg: '#0D47A1', border: '#90CAF9', icon: '→' },
+  unverified_hypothesis: { bg: '#FDECEA', fg: '#8E1C12', border: '#F5B7B1', icon: '?' },
+  related_paper: { bg: '#F2F4F5', fg: '#37474F', border: '#CFD8DC', icon: '○' },
+};
+
+const STATE_META: Record<ClaimEvidenceState, { en: string; ar: string; fg: string; bg: string; border: string }> = {
+  available: { en: 'Available', ar: 'متاح', fg: '#1B5E20', bg: '#F1F8F2', border: '#C8E6C9' },
+  incomplete: { en: 'Incomplete', ar: 'ناقص', fg: '#7A4F01', bg: '#FFFBEA', border: '#FFE082' },
+  conflicting: { en: 'Conflicting', ar: 'متعارض', fg: '#8E1C12', bg: '#FFF4F2', border: '#F5B7B1' },
+  unavailable: { en: 'Unavailable', ar: 'غير متاح', fg: '#37474F', bg: '#F5F5F5', border: '#CFD8DC' },
+};
+
+export function getClaimLabel(claim: ClaimResponse): ClaimLabel {
+  if (claim.label && claim.label in LABEL_META) return claim.label;
+  // Older saved conversations have no label: treat them as source-supported only if they have evidence.
+  return claim.evidence && claim.evidence.length > 0 ? 'source_supported' : 'unverified_hypothesis';
+}
+
+function getClaimState(claim: ClaimResponse): ClaimEvidenceState {
+  if (claim.evidenceState && claim.evidenceState in STATE_META) return claim.evidenceState;
+  const ev = claim.evidence || [];
+  if (ev.length === 0) return 'unavailable';
+  const stances = new Set(ev.map((e) => e.stance || 'supports'));
+  if (stances.has('supports') && stances.has('contradicts')) return 'conflicting';
+  if (ev.every((e) => e.hasAbstract === false)) return 'incomplete';
+  return 'available';
+}
+
+function strengthLabel(score: number, isArabic: boolean): string {
+  if (score >= 0.6) return isArabic ? 'قوية' : 'Strong';
+  if (score >= 0.4) return isArabic ? 'متوسطة' : 'Moderate';
+  return isArabic ? 'ضعيفة' : 'Weak';
+}
+
+const RelevanceDetails: React.FC<{ ev: EvidenceResponse; isArabic: boolean; anchorId?: string }> = ({
+  ev,
+  isArabic,
+  anchorId,
+}) => {
+  const relevance = typeof ev.relevance === 'number' ? ev.relevance : undefined;
+  if (relevance === undefined) return null;
+  const b = ev.relevanceBreakdown;
+  const keywordOnly = b?.scoreMethod === 'keyword';
+  return (
+    <div
+      id={anchorId}
+      className="evidence-relevance-box"
+      style={{
+        marginBottom: 10,
+        padding: '8px 12px',
+        borderRadius: 8,
+        border: '1px solid #C8DACF',
+        background: '#F7FAF8',
+        fontSize: 12,
+        lineHeight: 1.6,
+        color: '#1f2937',
+      }}
+    >
+      <div style={{ fontWeight: 700 }}>
+        {isArabic ? 'درجة الصلة بالسؤال: ' : 'Relevance to your question: '}
+        {relevance.toFixed(2)} ({strengthLabel(relevance, isArabic)})
+        {keywordOnly && (
+          <span style={{ fontWeight: 500, color: '#526D5C' }}>
+            {isArabic ? ' · مطابقة كلمات فقط' : ' · Keyword match only'}
+          </span>
+        )}
+      </div>
+      {b && (
+        <ul style={{ margin: '2px 0 0', paddingInlineStart: 18 }}>
+          {typeof b.semantic === 'number' && (
+            <li>
+              {isArabic ? 'تطابق المعنى: ' : 'Meaning match: '}
+              {b.semantic.toFixed(2)}
+            </li>
+          )}
+          <li>
+            {isArabic
+              ? `كلماتك المهمة الموجودة: ${b.termsFound.length} من ${b.termsTotal}`
+              : `Your key terms found: ${b.termsFound.length} of ${b.termsTotal}`}
+            {b.termsFound.length > 0 && <span style={{ color: '#4B5563' }}> ({b.termsFound.slice(0, 6).join(', ')})</span>}
+          </li>
+          <li>
+            {isArabic ? 'تطابق العنوان: ' : 'Title match: '}
+            {b.titleMatch >= 0.5
+              ? isArabic
+                ? 'نعم'
+                : 'yes'
+              : b.titleMatch > 0
+                ? isArabic
+                  ? 'جزئي'
+                  : 'partly'
+                : isArabic
+                  ? 'لا'
+                  : 'no'}
+          </li>
+        </ul>
+      )}
+      {typeof ev.supportScore === 'number' && (
+        <div style={{ marginTop: 2 }}>
+          {isArabic ? 'دعم الاقتباس لهذا الادعاء: ' : 'Support for this claim: '}
+          {ev.supportScore.toFixed(2)} ({strengthLabel(ev.supportScore + 0.05, isArabic)})
+        </div>
+      )}
+    </div>
+  );
+};
 
 /**
  * Format citation string following academic conventions:
@@ -59,7 +193,27 @@ function formatPaperCitation(ev: EvidenceResponse): string {
   return 'Academic Publication';
 }
 
-export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = 'en' }) => {
+export const EvidenceView: React.FC<EvidenceViewProps> = ({
+  claims: rawClaims,
+  language = 'en',
+  messageId = 'm',
+  expertiseLevel = 'intermediate',
+  isPaperSaved,
+  onSavePaper,
+  flaggedPaperIds = [],
+  isPaperFlagged,
+  onFlagPaper,
+  tourAnchors = false,
+}) => {
+  // Related papers (no specific claim extracted) are listed after the real claims.
+  const claims = [...(rawClaims || [])].sort(
+    (a, b) => Number(getClaimLabel(a) === 'related_paper') - Number(getClaimLabel(b) === 'related_paper')
+  );
+  const firstRelatedIdx = claims.findIndex((c) => getClaimLabel(c) === 'related_paper');
+  const usedLabels = LEGEND_LABELS.filter((l) => claims.some((c) => getClaimLabel(c) === l));
+  const hideScoresByDefault = expertiseLevel === 'beginner';
+  let firstSaveAnchorUsed = false;
+  let firstScoreAnchorUsed = false;
   // Track open/collapsed state per claim index. Default first claim open if claims exist.
   const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>(() => {
     const initial: Record<number, boolean> = {};
@@ -319,11 +473,52 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
         )}
       </div>
 
+      <div
+        id={tourAnchors ? 'label-legend' : undefined}
+        className="evidence-label-legend"
+        aria-label={isArabic ? 'معنى التصنيفات' : 'What the labels mean'}
+        style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10, fontSize: 11.5 }}
+      >
+        {(usedLabels.length > 0 ? usedLabels : LEGEND_LABELS).map((l) => {
+          const st = LABEL_STYLE[l];
+          return (
+            <span
+              key={l}
+              style={{
+                display: 'inline-flex',
+                gap: 4,
+                alignItems: 'center',
+                padding: '2px 8px',
+                borderRadius: 9999,
+                background: st.bg,
+                color: st.fg,
+                border: `1px solid ${st.border}`,
+              }}
+            >
+              <strong aria-hidden="true">{st.icon}</strong>
+              <strong>{isArabic ? LABEL_META[l].ar : LABEL_META[l].en}:</strong>
+              <span>{isArabic ? LABEL_META[l].descAr : LABEL_META[l].descEn}</span>
+            </span>
+          );
+        })}
+      </div>
+
       {claims.map((claim, idx) => {
         const isOpen = Boolean(expandedMap[idx]);
         const totalEvidence = claim.evidence?.length || 0;
-        const triggerId = `evidence-trigger-${idx}`;
-        const regionId = `evidence-region-${idx}`;
+        const triggerId = `evidence-trigger-${messageId}-${idx}`;
+        const regionId = `evidence-region-${messageId}-${idx}`;
+        const label = getClaimLabel(claim);
+        const labelStyle = LABEL_STYLE[label];
+        const state = getClaimState(claim);
+        const stateMeta = STATE_META[state];
+        const isConflicting = state === 'conflicting';
+        const orderedEvidence = isConflicting
+          ? [
+              ...(claim.evidence || []).filter((e) => (e.stance || 'supports') === 'supports'),
+              ...(claim.evidence || []).filter((e) => e.stance === 'contradicts'),
+            ]
+          : claim.evidence || [];
 
         const toggleLabel = isOpen
           ? (isArabic ? `طي تفاصيل الأدلة للادعاء ${idx + 1}` : `Collapse evidence details for Claim ${idx + 1}`)
@@ -332,14 +527,22 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
         const claimShortText = claim.text.length > 75 ? `${claim.text.substring(0, 75)}...` : claim.text;
 
         return (
-          <div key={idx} className="evidence-claim-card">
+          <React.Fragment key={`${messageId}-${idx}`}>
+          {idx === firstRelatedIdx && (
+            <div style={{ margin: '14px 0 6px', fontSize: 12.5, fontWeight: 700, color: '#37474F' }}>
+              {isArabic
+                ? 'أوراق ذات صلة (لم يُستخرج منها ادعاء محدد)'
+                : 'Related papers (no specific claim extracted)'}
+            </div>
+          )}
+          <div className="evidence-claim-card">
             {/* Accessible Trigger Button */}
             <button
               ref={(el) => {
                 buttonRefs.current[idx] = el;
               }}
               type="button"
-              id={triggerId}
+              id={tourAnchors && idx === 0 ? 'evidence-trigger-first' : triggerId}
               aria-controls={regionId}
               aria-expanded={isOpen}
               aria-label={`Claim ${idx + 1}: ${claimShortText}. ${toggleLabel}`}
@@ -379,8 +582,14 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                       wordBreak: 'break-word',
                     }}
                   >
-                    <span style={{ color: '#3C5245', marginRight: 6 }}>
-                      {isArabic ? `الادعاء ${idx + 1}:` : `Claim ${idx + 1}:`}
+                    <span style={{ color: '#3C5245', marginInlineEnd: 6 }}>
+                      {label === 'related_paper'
+                        ? isArabic
+                          ? `ورقة ${idx + 1}:`
+                          : `Paper ${idx + 1}:`
+                        : isArabic
+                          ? `الادعاء ${idx + 1}:`
+                          : `Claim ${idx + 1}:`}
                     </span>
                     {claimShortText}
                   </Text>
@@ -399,24 +608,42 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
               >
                 <Tag
                   style={{
-                    fontWeight: 600,
+                    fontWeight: 700,
                     fontSize: '11px',
                     padding: '2px 10px',
                     margin: 0,
                     borderRadius: 9999,
-                    background: totalEvidence > 0 ? '#E8F5E9' : '#F2F6F3',
-                    color: totalEvidence > 0 ? '#1B5E20' : '#526D5C',
-                    border: '1px solid #A5D6A7',
+                    background: labelStyle.bg,
+                    color: labelStyle.fg,
+                    border: `1px solid ${labelStyle.border}`,
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: 4,
                   }}
                 >
-                  <BookOutlined style={{ fontSize: '11px' }} />
-                  {isArabic
-                    ? `مدعوم بمصدر (${totalEvidence} ${totalEvidence === 1 ? 'مصدر' : 'مصادر'})`
-                    : `Source-supported (${totalEvidence} ${totalEvidence === 1 ? 'source' : 'sources'})`}
+                  <span aria-hidden="true">{labelStyle.icon}</span>
+                  {isArabic ? LABEL_META[label].ar : LABEL_META[label].en}
+                  {totalEvidence > 0 &&
+                    (isArabic
+                      ? ` (${totalEvidence} ${totalEvidence === 1 ? 'مصدر' : 'مصادر'})`
+                      : ` (${totalEvidence} ${totalEvidence === 1 ? 'source' : 'sources'})`)}
                 </Tag>
+                {label !== 'related_paper' && (
+                  <Tag
+                    style={{
+                      fontWeight: 600,
+                      fontSize: '11px',
+                      padding: '2px 10px',
+                      margin: 0,
+                      borderRadius: 9999,
+                      background: stateMeta.bg,
+                      color: stateMeta.fg,
+                      border: `1px solid ${stateMeta.border}`,
+                    }}
+                  >
+                    {isArabic ? `الدليل: ${stateMeta.ar}` : `Evidence: ${stateMeta.en}`}
+                  </Tag>
+                )}
               </div>
             </button>
 
@@ -449,20 +676,75 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                   </div>
                 </div>
 
+                {/* Evidence state explanation in words */}
+                {state === 'incomplete' && (
+                  <div className="evidence-status-box" role="note" style={{ marginBottom: 10 }}>
+                    <InfoCircleOutlined aria-hidden="true" />
+                    <span>
+                      {isArabic
+                        ? 'متاح العنوان والبيانات الوصفية فقط؛ افتح الورقة للتأكد.'
+                        : 'Only the title/metadata is available; open the paper to check.'}
+                    </span>
+                  </div>
+                )}
+                {isConflicting && (
+                  <div className="evidence-status-box" role="note" style={{ marginBottom: 10 }}>
+                    <InfoCircleOutlined aria-hidden="true" />
+                    <span>
+                      {isArabic
+                        ? 'الدراسات مختلفة في هذه النقطة: الأوراق الداعمة أولًا ثم المعارضة.'
+                        : 'Studies disagree on this point: supporting papers first, then contradicting ones.'}
+                    </span>
+                  </div>
+                )}
+                {label === 'unverified_hypothesis' && (
+                  <div className="evidence-status-box" role="note" style={{ marginBottom: 10 }}>
+                    <InfoCircleOutlined aria-hidden="true" />
+                    <span>
+                      {isArabic
+                        ? 'هذه فرضية من الذكاء الاصطناعي ولا توجد ورقة تثبتها.'
+                        : 'This is an AI hypothesis; none of the retrieved papers establishes it.'}
+                    </span>
+                  </div>
+                )}
+
                 {/* Evidence Passages */}
-                {claim.evidence && claim.evidence.length > 0 ? (
+                {orderedEvidence.length > 0 ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    {claim.evidence.map((ev, evIdx) => {
+                    {orderedEvidence.map((ev, evIdx) => {
                       const paperCitation = formatPaperCitation(ev);
+                      const hasAbstract = ev.hasAbstract !== false;
                       const statusText =
-                        ev.evidenceStatus === 'verified'
-                          ? (isArabic ? 'تم التحقق في قاعدة بيانات OpenAlex' : 'Verified in OpenAlex corpus')
-                          : (ev.evidenceStatus ||
-                             claim.citationCheckStatus ||
-                             (isArabic ? 'تم العثور على الورقة والمستخلص في OpenAlex' : 'Paper and abstract found; verified in OpenAlex corpus.'));
+                        ev.citationCheckStatus ||
+                        (ev.evidenceStatus === 'incomplete' || !hasAbstract
+                          ? isArabic
+                            ? 'تم العثور على العنوان فقط في OpenAlex (لا يوجد مستخلص)'
+                            : 'Only the title was found in OpenAlex (no abstract)'
+                          : isArabic
+                            ? 'تم العثور على الورقة والمستخلص في OpenAlex (لم تتم المراجعة مقابل النص الكامل)'
+                            : 'Paper and abstract found in OpenAlex (not checked against full text)');
+                      const saved = isPaperSaved ? isPaperSaved(ev) : false;
+                      const flagged = isPaperFlagged
+                        ? isPaperFlagged(ev)
+                        : Boolean(ev.paperId && flaggedPaperIds.includes(ev.paperId));
+                      const saveAnchor = tourAnchors && !firstSaveAnchorUsed;
+                      if (saveAnchor) firstSaveAnchorUsed = true;
+                      const scoreAnchor = tourAnchors && !firstScoreAnchorUsed && typeof ev.relevance === 'number';
+                      if (scoreAnchor) firstScoreAnchorUsed = true;
+                      const showStanceHeading =
+                        isConflicting &&
+                        (evIdx === 0 || (orderedEvidence[evIdx - 1].stance || 'supports') !== (ev.stance || 'supports'));
 
                       return (
-                        <div key={evIdx} className="evidence-passage-card">
+                        <React.Fragment key={`${ev.paperId || evIdx}-${evIdx}`}>
+                        {showStanceHeading && (
+                          <div style={{ fontWeight: 700, fontSize: 12.5, color: ev.stance === 'contradicts' ? '#8E1C12' : '#1B5E20' }}>
+                            {ev.stance === 'contradicts'
+                              ? isArabic ? 'أوراق تعارض الادعاء' : 'Contradicts'
+                              : isArabic ? 'أوراق تدعم الادعاء' : 'Supports'}
+                          </div>
+                        )}
+                        <div className="evidence-passage-card">
                           {/* Card Header: Paper # + Location Tag + Rank + Retrieval Score */}
                           <div
                             style={{
@@ -484,17 +766,19 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               {ev.quoteLocation && (
                                 <Tag style={{ fontSize: '11px', margin: 0, fontWeight: 600, borderRadius: 9999, background: '#EFF6FF', color: '#1D4ED8', border: '1px solid #BFDBFE' }}>
-                                  📍 {isArabic ? `الموضع: ${ev.quoteLocation}` : `Location: ${ev.quoteLocation}`}
+                                  {isArabic
+                                ? `الموضع: ${ev.quoteLocation === 'Abstract' ? 'المستخلص' : 'العنوان فقط (لا يوجد مستخلص)'}`
+                                : `Location: ${ev.quoteLocation}`}
                                 </Tag>
                               )}
-                              {ev.searchRank !== undefined && ev.searchRank !== null && (
-                                <Tag style={{ fontSize: '11px', margin: 0, fontWeight: 500, borderRadius: 9999, background: '#F2F6F3', color: '#526D5C', border: '1px solid #C8DACF' }}>
-                                  {isArabic ? `الترتيب: #${ev.searchRank}` : `Search Rank: #${ev.searchRank}`}
+                              {ev.stance === 'contradicts' && (
+                                <Tag style={{ fontSize: '11px', margin: 0, fontWeight: 700, borderRadius: 9999, background: '#FDECEA', color: '#8E1C12', border: '1px solid #F5B7B1' }}>
+                                  {isArabic ? 'تعارض الادعاء' : 'Contradicts this claim'}
                                 </Tag>
                               )}
-                              {ev.retrievalScore !== undefined && ev.retrievalScore > 0 && (
+                              {typeof ev.relevance === 'number' && (
                                 <Tag style={{ fontSize: '11px', margin: 0, fontWeight: 600, borderRadius: 9999, background: '#E8F5E9', color: '#1B5E20', border: '1px solid #A5D6A7' }}>
-                                  {isArabic ? `مطابقة الاسترجاع: ${(ev.retrievalScore * 100).toFixed(0)}%` : `Retrieval Score: ${(ev.retrievalScore * 100).toFixed(0)}%`}
+                                  {isArabic ? `الصلة: ${ev.relevance.toFixed(2)}` : `Relevance: ${ev.relevance.toFixed(2)}`}
                                 </Tag>
                               )}
                             </div>
@@ -560,6 +844,17 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                             )}
                           </div>
 
+                          {hideScoresByDefault ? (
+                            <details style={{ marginBottom: 10, fontSize: 12 }}>
+                              <summary style={{ cursor: 'pointer', color: '#1D4ED8', fontWeight: 600 }}>
+                                {isArabic ? 'تفاصيل الدرجة' : 'Score details'}
+                              </summary>
+                              <RelevanceDetails ev={ev} isArabic={isArabic} anchorId={scoreAnchor ? 'relevance-score-first' : undefined} />
+                            </details>
+                          ) : (
+                            <RelevanceDetails ev={ev} isArabic={isArabic} anchorId={scoreAnchor ? 'relevance-score-first' : undefined} />
+                          )}
+
                           {/* 3. Direct Key Quote Box (بطاقة الاقتباس المباشر ومعاينة الفقرة) */}
                           <div
                             style={{
@@ -574,11 +869,14 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', gap: 4 }}>
                               <Text strong style={{ fontSize: '12px', color: '#166534', display: 'flex', alignItems: 'center', gap: 5 }}>
                                 <span style={{ fontSize: '16px', lineHeight: 1 }}>❝</span>
-                                {isArabic ? 'الاقتباس العلمي المباشر من الأوراق المحكمة:' : 'Direct Academic Quote & Core Empirical Excerpt:'}
+                                {hasAbstract
+                                  ? isArabic
+                                    ? 'الجملة الأقرب للادعاء من المستخلص:'
+                                    : 'Closest sentence to this claim (from the abstract):'
+                                  : isArabic
+                                    ? 'عنوان الورقة (لا يوجد مستخلص):'
+                                    : 'Paper title (no abstract available):'}
                               </Text>
-                              <Tag style={{ margin: 0, fontSize: '10.5px', background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC', fontWeight: 600 }}>
-                                {isArabic ? 'اقتباس موثق' : 'Verified Citation'}
-                              </Tag>
                             </div>
                             <blockquote
                               style={{
@@ -691,8 +989,70 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
                                 <span className="sr-only"> (opens in a new tab)</span>
                               </a>
                             )}
+                            {onSavePaper && (
+                              <button
+                                type="button"
+                                id={saveAnchor ? 'save-paper-first' : undefined}
+                                className="evidence-action-btn"
+                                aria-pressed={saved}
+                                onClick={() => onSavePaper(ev, claim)}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  padding: '6px 14px',
+                                  borderRadius: '6px',
+                                  backgroundColor: saved ? '#FFF8E1' : '#FFFFFF',
+                                  color: saved ? '#7A4F01' : '#3C5245',
+                                  border: `1px solid ${saved ? '#FFE082' : '#C8DACF'}`,
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {saved ? <StarFilled aria-hidden="true" /> : <StarOutlined aria-hidden="true" />}
+                                {saved
+                                  ? isArabic ? 'محفوظة في قائمة القراءة' : 'Saved to reading list'
+                                  : isArabic ? 'احفظ في قائمة القراءة' : 'Save to reading list'}
+                              </button>
+                            )}
+                            {onFlagPaper && label !== 'related_paper' && (
+                              <Tooltip
+                                title={
+                                  isArabic
+                                    ? 'لن تُستخدم هذه الورقة في إجاباتك القادمة'
+                                    : 'This paper will be left out of your next answers'
+                                }
+                              >
+                                <button
+                                  type="button"
+                                  className="evidence-action-btn"
+                                  aria-pressed={flagged}
+                                  onClick={() => onFlagPaper(ev, claim)}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    padding: '6px 14px',
+                                    borderRadius: '6px',
+                                    backgroundColor: flagged ? '#FDECEA' : '#FFFFFF',
+                                    color: flagged ? '#8E1C12' : '#4B5563',
+                                    border: `1px solid ${flagged ? '#F5B7B1' : '#E5E7EB'}`,
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  {flagged ? <FlagFilled aria-hidden="true" /> : <FlagOutlined aria-hidden="true" />}
+                                  {flagged
+                                    ? isArabic ? 'تم الإبلاغ: لا تدعم الادعاء' : "Flagged: doesn't support the claim"
+                                    : isArabic ? 'هذه الورقة لا تدعم الادعاء' : "This paper doesn't support the claim"}
+                                </button>
+                              </Tooltip>
+                            )}
                           </div>
                         </div>
+                        </React.Fragment>
                       );
                     })}
                   </div>
@@ -726,6 +1086,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ claims, language = '
               </div>
             )}
           </div>
+          </React.Fragment>
         );
       })}
     </div>
