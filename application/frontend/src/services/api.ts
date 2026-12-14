@@ -1,6 +1,9 @@
 import type {
   AIModelInfo,
+  AnswerConfidence,
   ChatResponse,
+  ClaimLabel,
+  MessageFeedback,
   ClaimResponse,
   EvidenceResponse,
   ModelsResponse,
@@ -130,6 +133,8 @@ export interface AskQuestionOptions {
   ragPapers?: RagPaper[];
   mode?: RagMode;
   thinkingLevel?: ThinkingLevel;
+  /** Papers the user flagged as not supporting a claim; the server leaves them out. */
+  excludedPaperIds?: string[];
 }
 
 export interface RagIndexResult {
@@ -322,6 +327,7 @@ export async function askQuestionStream(
         ragPapers: compactRagPapers(options?.ragPapers),
         mode: options?.mode,
         thinkingLevel: options?.thinkingLevel,
+        excludedPaperIds: options?.excludedPaperIds?.length ? options.excludedPaperIds : undefined,
       }),
       signal: controller.signal,
     });
@@ -405,6 +411,7 @@ export async function askQuestionStream(
                   thought: event.thought || accumulatedThought,
                   thinkingDuration: duration,
                   usage: event.usage,
+                  answerConfidence: event.answerConfidence,
                 };
               }
             } catch (jsonErr) {
@@ -1131,6 +1138,34 @@ ${goalLine}${prefLine}${ragLine}
     },
   };
 
+  const isNotSureDemo = !isOutOfScopeQuery && mode !== 'planning' && MOCK_NOT_SURE_RE.test(lowerQuery);
+  let answerConfidence: AnswerConfidence | undefined;
+  if (isOutOfScopeQuery) {
+    answerConfidence = undefined;
+  } else if (isNotSureDemo) {
+    answer = isArabic
+      ? 'لست متأكدًا. الأوراق التي وجدتها لا ترتبط بسؤالك بدرجة كافية (كلها أقل من حد الصلة 0.40)، لذلك لن أجيب منها.\n\n**أوراق قد تكون ذات صلة (غير مؤكدة):**\n- Glaze chemistry of Islamic lustreware\n- Ceramic technology in the medieval Mediterranean\n\nجرّب تضييق السؤال: اذكر الفترة أو المكان أو نوع الطلاء.'
+      : "I am not sure. The papers I found are not related enough to your question (all scored below the 0.40 relevance threshold), so I won't answer from them.\n\n**Possibly related, not verified:**\n- Glaze chemistry of Islamic lustreware\n- Ceramic technology in the medieval Mediterranean\n\nTry narrowing your question: name the period, the place or the glaze type.";
+    claims = [];
+    answerConfidence = {
+      level: 'none',
+      reasons: ['all_below_threshold'],
+      topScores: [0.31, 0.27],
+      scoreMethod: 'keyword',
+      possiblyRelated: [
+        { title: 'Glaze chemistry of Islamic lustreware', paperLink: '', relevance: 0.31 },
+        { title: 'Ceramic technology in the medieval Mediterranean', paperLink: '', relevance: 0.27 },
+      ],
+    };
+  } else {
+    claims = enrichMockClaims(claims, query, isArabic, isPlantDiseaseQuery || mode === 'planning');
+    answerConfidence = computeMockConfidence(claims);
+    if (answerConfidence.level === 'low') {
+      answer = (isArabic ? 'لست متأكدًا تمامًا: ' : 'I am not sure about all of this: ') + answer;
+    }
+    answer += mockPersonaNote(prefs?.expertiseLevel, isArabic);
+  }
+
   return {
     answer,
     thought: finalThought,
@@ -1138,5 +1173,264 @@ ${goalLine}${prefLine}${ragLine}
     updatedSummary,
     usage,
     claims,
+    answerConfidence,
   };
+}
+
+// ===== Offline demo (mock mode) support for labels, evidence states and scores =====
+
+const MOCK_NOT_SURE_RE = /(pottery|medieval|glaze|فخار|العصور الوسطى)/i;
+const MOCK_STOPWORDS = new Set(
+  'the and for with from how what why can you are tell about using use this that in on at to of a an is do does which who used methods method'.split(' ')
+);
+
+// Small Arabic to English map so Arabic demo questions are scored against the
+// English demo abstracts the same way the server's bilingual dictionary does.
+const MOCK_AR_EN: Record<string, string> = {
+  'التعلم': 'learning',
+  'العميق': 'deep',
+  'اكتشاف': 'detection',
+  'أمراض': 'disease',
+  'مرض': 'disease',
+  'النبات': 'plant',
+  'النباتات': 'plant',
+  'صور': 'image',
+  'الأوراق': 'leaf',
+  'أوراق': 'leaf',
+  'الزراعة': 'agriculture',
+  'المحاصيل': 'crop',
+};
+
+function mockTerms(text: string): string[] {
+  return Array.from(
+    new Set(
+      (text.toLowerCase().match(/[a-z0-9\u0600-\u06FF]{3,}/g) || [])
+        .map((w) => MOCK_AR_EN[w] || w)
+        .filter((w) => !MOCK_STOPWORDS.has(w))
+    )
+  );
+}
+
+function mockOverlap(terms: string[], text: string): string[] {
+  const hay = text.toLowerCase();
+  return terms.filter((t) => hay.includes(t.replace(/s$/, '')));
+}
+
+function mockScoreEvidence(ev: EvidenceResponse, query: string, claimText: string): EvidenceResponse {
+  const terms = mockTerms(query);
+  const title = ev.paperTitle || '';
+  const body = `${title} ${ev.sourcePassage || ''}`;
+  const found = mockOverlap(terms, body);
+  const inTitle = mockOverlap(terms, title);
+  const termCoverage = terms.length ? found.length / terms.length : 0;
+  const titleMatch = terms.length ? inTitle.length / terms.length : 0;
+  // Demo data is hand-picked, so blend keyword coverage with the demo paper's prior score.
+  const prior = typeof ev.retrievalScore === 'number' ? ev.retrievalScore : 0.6;
+  const relevance = Math.min(1, Math.max(0, 0.5 * prior + 0.35 * termCoverage + 0.15 * titleMatch));
+  const claimTerms = mockTerms(claimText);
+  const support = claimTerms.length ? mockOverlap(claimTerms, ev.sourcePassage || '').length / claimTerms.length : 0;
+  const hasAbstract = Boolean(ev.sourcePassage && ev.sourcePassage.trim().length > 40);
+  return {
+    ...ev,
+    relevance: Number(relevance.toFixed(2)),
+    retrievalScore: Number(relevance.toFixed(2)),
+    relevanceBreakdown: {
+      semantic: null,
+      termCoverage: Number(termCoverage.toFixed(2)),
+      titleMatch: Number(titleMatch.toFixed(2)),
+      termsFound: inTitle.concat(found.filter((t) => !inTitle.includes(t))),
+      termsTotal: terms.length,
+      scoreMethod: 'keyword',
+    },
+    supportScore: ev.supportScore ?? Number(Math.max(0.35, support).toFixed(2)),
+    stance: ev.stance || 'supports',
+    hasAbstract,
+    evidenceStatus: hasAbstract ? 'available' : 'incomplete',
+    quoteLocation: hasAbstract ? 'Abstract' : 'Title only (no abstract in OpenAlex)',
+    quote: ev.quote || ev.sourcePassage,
+  };
+}
+
+function demoLabelClaims(isArabic: boolean): ClaimResponse[] {
+  const interpretationEvidence: EvidenceResponse = {
+    paperId: 'https://doi.org/10.3389/fpls.2016.01419',
+    paperTitle: 'Using Deep Learning for Image-Based Plant Disease Detection',
+    authors: 'Mohanty, Hughes & Salathé',
+    publicationYear: 2016,
+    paperLink: 'https://doi.org/10.3389/fpls.2016.01419',
+    sourcePassage:
+      'Trained on 54,306 images of diseased and healthy leaves, the model reaches 99.35% accuracy on a held-out test set, but accuracy drops substantially when tested on images taken under conditions different from the training images.',
+    retrievalScore: 0.86,
+    sourceOrigin: 'openalex',
+  };
+  const contradicting: EvidenceResponse = {
+    ...interpretationEvidence,
+    stance: 'contradicts',
+    supportScore: 0.52,
+  };
+  const supporting: EvidenceResponse = {
+    paperId: 'https://doi.org/10.1016/j.compag.2018.01.009',
+    paperTitle: 'Deep learning models for plant disease detection and diagnosis',
+    authors: 'Ferentinos',
+    publicationYear: 2018,
+    paperLink: 'https://doi.org/10.1016/j.compag.2018.01.009',
+    sourcePassage:
+      'Convolutional neural network models were trained on 87,848 images and reached a 99.53% success rate, which makes the approach suitable as an early warning tool in real cultivation conditions.',
+    retrievalScore: 0.9,
+    sourceOrigin: 'openalex',
+    stance: 'supports',
+  };
+  const titleOnly: EvidenceResponse = {
+    paperId: 'https://openalex.org/W2963000000',
+    paperTitle: 'A survey of transfer learning for crop disease recognition',
+    authors: 'Academic Researchers',
+    publicationYear: 2022,
+    paperLink: 'https://openalex.org/W2963000000',
+    sourcePassage: '',
+    retrievalScore: 0.55,
+    sourceOrigin: 'openalex',
+  };
+  return [
+    {
+      text: isArabic
+        ? 'النماذج المدربة على صور المعمل تعمل بشكل ممتاز في ظروف الحقل الحقيقية.'
+        : 'Models trained on lab images work just as well in real field conditions.',
+      type: 'empirical',
+      label: 'source_supported',
+      evidenceState: 'conflicting',
+      evidence: [supporting, contradicting],
+    },
+    {
+      text: isArabic
+        ? 'هذا يعني غالبًا أن جودة وتنوع بيانات التدريب أهم من نوع الشبكة نفسها.'
+        : 'This likely means that the quality and variety of training images matter more than the network type itself.',
+      type: 'theoretical',
+      label: 'ai_interpretation',
+      evidenceState: 'available',
+      evidence: [{ ...interpretationEvidence, supportScore: 0.28 }],
+    },
+    {
+      text: isArabic
+        ? 'خطوتك القادمة: جرّب نموذجًا مدربًا مسبقًا مثل MobileNetV2 على صور من حقل حقيقي وقارن النتيجة.'
+        : 'Next step: try a pre-trained model such as MobileNetV2 on photos from a real field and compare the result.',
+      type: 'recommendation',
+      label: 'ai_recommendation',
+      evidenceState: 'unavailable',
+      evidence: [],
+    },
+    {
+      text: isArabic
+        ? 'قد تقلل الصور متعددة الأطياف الحاجة لعدد كبير من الصور المعلّمة.'
+        : 'Multispectral images might reduce the number of labelled images needed.',
+      type: 'hypothesis',
+      label: 'unverified_hypothesis',
+      evidenceState: 'unavailable',
+      evidence: [],
+    },
+    {
+      text: isArabic
+        ? 'تم استرجاع ورقة ذات صلة؛ لم يُستخرج منها ادعاء محدد.'
+        : 'Related paper retrieved; no specific claim extracted.',
+      type: 'related',
+      label: 'related_paper',
+      evidenceState: 'incomplete',
+      evidence: [titleOnly],
+    },
+  ];
+}
+
+function enrichMockClaims(
+  claims: ClaimResponse[],
+  query: string,
+  isArabic: boolean,
+  includeLabelDemo: boolean
+): ClaimResponse[] {
+  const all = includeLabelDemo ? [...claims, ...demoLabelClaims(isArabic)] : claims;
+  return all.map((c) => {
+    const label: ClaimLabel =
+      c.label || (c.type === 'Source-supported' || (c.evidence && c.evidence.length) ? 'source_supported' : 'unverified_hypothesis');
+    const evidence = (c.evidence || []).map((ev) => mockScoreEvidence(ev, query, c.text));
+    const stances = new Set(evidence.map((e) => e.stance || 'supports'));
+    const evidenceState =
+      c.evidenceState ||
+      (evidence.length === 0
+        ? 'unavailable'
+        : stances.has('contradicts') && stances.has('supports')
+          ? 'conflicting'
+          : evidence.every((e) => !e.hasAbstract)
+            ? 'incomplete'
+            : 'available');
+    return {
+      ...c,
+      type: c.type === 'Source-supported' ? 'empirical' : c.type,
+      label,
+      evidenceState,
+      evidence,
+    };
+  });
+}
+
+function computeMockConfidence(claims: ClaimResponse[]): AnswerConfidence {
+  const scores = claims
+    .flatMap((c) => c.evidence.map((e) => e.relevance ?? 0))
+    .sort((a, b) => b - a);
+  const unique = Array.from(new Set(scores));
+  const strong = unique.filter((s) => s >= 0.6);
+  const usable = unique.filter((s) => s >= 0.4);
+  const reasons: AnswerConfidence['reasons'] = [];
+  const real = claims.filter((c) => c.label !== 'related_paper');
+  const weak = real.filter((c) => c.label === 'unverified_hypothesis' || c.evidenceState === 'unavailable');
+  if (real.length && weak.length > real.length / 2) reasons.push('mostly_unverified');
+  if (claims.some((c) => c.evidenceState === 'conflicting')) reasons.push('conflicting_evidence');
+  let level: AnswerConfidence['level'];
+  if (usable.length === 0) {
+    level = 'none';
+    reasons.unshift('all_below_threshold');
+  } else if (usable.length === 1 || strong.length === 0) {
+    level = 'low';
+    reasons.unshift(usable.length === 1 ? 'few_relevant_papers' : 'no_strong_papers');
+  } else {
+    const top3 = unique.slice(0, 3);
+    const mean = top3.reduce((a, b) => a + b, 0) / top3.length;
+    level = strong.length >= 2 && mean >= 0.6 ? 'high' : 'medium';
+  }
+  if (level === 'high' && reasons.includes('conflicting_evidence')) level = 'medium';
+  if (reasons.includes('mostly_unverified') && level !== 'none') level = 'low';
+  return { level, reasons, topScores: unique.slice(0, 3), scoreMethod: 'keyword' };
+}
+
+function mockPersonaNote(level: UserPreferences['expertiseLevel'], isArabic: boolean): string {
+  if (level === 'beginner') {
+    return isArabic
+      ? '\n\n**مصطلحات بسيطة:**\n- **CNN**: نوع من الشبكات يتعلم من الصور.\n- **نموذج مدرب مسبقًا**: نموذج تعلّم من صور كثيرة قبل كده، وبنكمل تدريبه على بياناتنا.\n\n**خطوتك الجاية:** اقرأ ورقة Liu & Wang (2021) الأول.'
+      : '\n\n**Key terms, simply:**\n- **CNN**: a type of network that learns from images.\n- **Pre-trained model**: a model already trained on many images that we fine-tune on our own data.\n\n**Your next step:** read Liu & Wang (2021) first.';
+  }
+  if (level === 'advanced') {
+    return isArabic
+      ? '\n\n**ملاحظة تقنية:** دقة 99% في الأوراق دي على PlantVillage (صور معمل بخلفية موحدة)؛ راجع الـ domain shift وطريقة تقسيم البيانات قبل المقارنة.'
+      : '\n\n**Technical note:** the ~99% accuracies are on PlantVillage (lab images, uniform background); check domain shift and the train/test split before comparing results.';
+  }
+  return '';
+}
+
+/** Sends anonymous feedback counts to the server (no message text or personal data). */
+export async function sendFeedback(
+  baseUrl: string,
+  feedback: MessageFeedback,
+  useMockMode = false
+): Promise<void> {
+  if (useMockMode || !baseUrl) return;
+  try {
+    await fetch(`${baseUrl.replace(/\/+$/, '')}/api/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rating: feedback.rating,
+        reason: feedback.reason,
+        flaggedCount: feedback.flaggedPaperIds?.length || 0,
+      }),
+    });
+  } catch {
+    // Feedback is best-effort.
+  }
 }
