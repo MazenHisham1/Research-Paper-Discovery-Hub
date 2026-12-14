@@ -39,6 +39,7 @@ interface SettingsModalProps {
   onSave: (newSettings: AppSettings) => void;
   userPreferences?: UserPreferences;
   onSavePreferences?: (prefs: UserPreferences) => void;
+  onRestartTour?: () => void;
 }
 
 type SettingsFormValues = AppSettings & UserPreferences;
@@ -49,6 +50,7 @@ interface SettingsModalContentProps {
   onSave: (newSettings: AppSettings) => void;
   userPreferences?: UserPreferences;
   onSavePreferences?: (prefs: UserPreferences) => void;
+  onRestartTour?: () => void;
 }
 
 const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
@@ -57,6 +59,7 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
   onSave,
   userPreferences,
   onSavePreferences,
+  onRestartTour,
 }) => {
   const isArabic = settings.language === 'ar';
   const initialProvider: 'openrouter' | 'gemini' =
@@ -229,7 +232,9 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
 
       onSavePreferences({
         enableRagMemory: true,
-        autoSaveToRag: true,
+        autoSaveToRag: values.autoSaveToRag !== false,
+        expertiseLevel: values.expertiseLevel || 'intermediate',
+        simplifiedReading: Boolean(values.simplifiedReading),
         favoriteTopics: Array.isArray(values.favoriteTopics) ? values.favoriteTopics : [],
         preferredKeywords: Array.isArray(values.preferredKeywords) ? values.preferredKeywords : [],
         excludedKeywords: Array.isArray(values.excludedKeywords) ? values.excludedKeywords : [],
@@ -545,6 +550,76 @@ const SettingsModalContent: React.FC<SettingsModalContentProps> = ({
   const preferencesTabContent = (
     <div>
       <Form.Item
+        label={isArabic ? 'مين انت؟ (طريقة الشرح)' : 'Who are you? (how answers are explained)'}
+        name="expertiseLevel"
+        extra={
+          isArabic
+            ? 'بيغير طريقة الشرح بس؛ المصادر والتحقق زي ما هم.'
+            : 'Changes how answers are explained only; sources and checks stay the same.'
+        }
+      >
+        <Radio.Group style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <Radio value="beginner">
+            <strong>{isArabic ? 'محتاج شرح مبسط (Guided)' : 'Guided: explain simply'}</strong>
+            <span style={{ display: 'block', fontSize: 12, opacity: 0.8 }}>
+              {isArabic
+                ? 'تعريف المصطلحات، فقرات قصيرة، خطوة جاية واحدة. الدرجات مخفية ورا "التفاصيل".'
+                : 'Defines terms, short paragraphs, one next step. Scores hidden behind "Details".'}
+            </span>
+          </Radio>
+          <Radio value="intermediate">
+            <strong>{isArabic ? 'عايز أتأكد بسرعة (Standard)' : 'Standard: check sources quickly'}</strong>
+            <span style={{ display: 'block', fontSize: 12, opacity: 0.8 }}>
+              {isArabic ? 'شرح متوسط وتذكير بمراجعة كل مصدر.' : 'Moderate depth, with a reminder to check each source.'}
+            </span>
+          </Radio>
+          <Radio value="advanced">
+            <strong>{isArabic ? 'متقدم (Expert)' : 'Expert: concise and technical'}</strong>
+            <span style={{ display: 'block', fontSize: 12, opacity: 0.8 }}>
+              {isArabic
+                ? 'مختصر وتقني: الطرق والبيانات والمقاييس والقيود، والدرجات بالتفصيل.'
+                : 'Methods, datasets, metrics and limitations, with full score details.'}
+            </span>
+          </Radio>
+        </Radio.Group>
+      </Form.Item>
+
+      <Form.Item
+        label={isArabic ? 'قراءة مبسطة' : 'Simplified reading'}
+        name="simplifiedReading"
+        valuePropName="checked"
+        extra={isArabic ? 'من غير جداول، وجمل قصيرة.' : 'No tables, short sentences.'}
+      >
+        <Switch />
+      </Form.Item>
+
+      <Form.Item
+        label={isArabic ? 'تذكّر الأوراق تلقائيًا لتحسين الإجابات' : 'Remember papers automatically for better answers'}
+        name="autoSaveToRag"
+        valuePropName="checked"
+        extra={
+          isArabic
+            ? 'دي ذاكرة البحث بس. قائمة القراءة بتتحفظ لما تدوس "احفظ".'
+            : 'This is search memory only. Your reading list only changes when you press Save.'
+        }
+      >
+        <Switch />
+      </Form.Item>
+
+      {onRestartTour && (
+        <Form.Item>
+          <Button
+            onClick={() => {
+              onClose();
+              onRestartTour();
+            }}
+          >
+            {isArabic ? 'إعادة تشغيل الجولة التعريفية' : 'Restart the tour'}
+          </Button>
+        </Form.Item>
+      )}
+
+      <Form.Item
         label={isArabic ? 'الموضوعات البحثية المفضلة' : 'Favorite Research Topics'}
         name="favoriteTopics"
         extra={
@@ -719,6 +794,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSave,
   userPreferences,
   onSavePreferences,
+  onRestartTour,
 }) => {
   const isArabic = settings.language === 'ar';
 
@@ -749,6 +825,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           onSave={onSave}
           userPreferences={userPreferences}
           onSavePreferences={onSavePreferences}
+          onRestartTour={onRestartTour}
         />
       )}
     </Modal>
