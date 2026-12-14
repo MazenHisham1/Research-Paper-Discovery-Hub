@@ -15,7 +15,12 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   researchGoal: '',
   autoSaveToRag: true,
   enableRagMemory: true,
+  expertiseLevel: 'intermediate',
+  simplifiedReading: false,
 };
+
+const VALID_EXPERTISE = new Set(['beginner', 'intermediate', 'advanced']);
+const VALID_READING_STATUS = new Set(['to_read', 'read', 'use_in_paper']);
 
 let memoryPapersCache: RagPaper[] | null = null;
 
@@ -90,8 +95,13 @@ function normalizeUserPreferences(raw: unknown): UserPreferences {
     excludedKeywords: normalizeStringList(obj.excludedKeywords),
     minPublicationYear: parsedYear,
     researchGoal: typeof obj.researchGoal === 'string' ? obj.researchGoal : '',
-    autoSaveToRag: true,
-    enableRagMemory: true,
+    autoSaveToRag: typeof obj.autoSaveToRag === 'boolean' ? obj.autoSaveToRag : true,
+    enableRagMemory: typeof obj.enableRagMemory === 'boolean' ? obj.enableRagMemory : true,
+    expertiseLevel:
+      typeof obj.expertiseLevel === 'string' && VALID_EXPERTISE.has(obj.expertiseLevel)
+        ? (obj.expertiseLevel as UserPreferences['expertiseLevel'])
+        : 'intermediate',
+    simplifiedReading: obj.simplifiedReading === true,
   };
 }
 
@@ -264,6 +274,25 @@ function normalizeRagPaper(raw: Partial<RagPaper>): RagPaper {
     embedding: Array.isArray(raw.embedding)
       ? raw.embedding.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
       : undefined,
+    saved: raw.saved === true ? true : undefined,
+    savedFrom:
+      raw.savedFrom && typeof raw.savedFrom === 'object'
+        ? {
+            conversationId:
+              typeof raw.savedFrom.conversationId === 'string' ? raw.savedFrom.conversationId : undefined,
+            claimText: typeof raw.savedFrom.claimText === 'string' ? raw.savedFrom.claimText : undefined,
+            question: typeof raw.savedFrom.question === 'string' ? raw.savedFrom.question : undefined,
+          }
+        : undefined,
+    status:
+      typeof raw.status === 'string' && VALID_READING_STATUS.has(raw.status)
+        ? raw.status
+        : raw.saved === true
+          ? 'to_read'
+          : undefined,
+    relevance:
+      typeof raw.relevance === 'number' && Number.isFinite(raw.relevance) ? raw.relevance : undefined,
+    flagged: raw.flagged === true ? true : undefined,
   };
 }
 
@@ -341,6 +370,13 @@ function mergePaperPreservingUserMetadata(incoming: RagPaper, existing?: RagPape
     tags: normalizeStringList([...(existing.tags || []), ...(incoming.tags || [])]),
     userNote: incoming.userNote !== undefined ? incoming.userNote : existing.userNote,
     embedding: incoming.embedding !== undefined ? incoming.embedding : existing.embedding,
+    // An automatic (memory-only) save must never remove a paper from the reading list.
+    saved: incoming.saved || existing.saved,
+    savedFrom: incoming.savedFrom || existing.savedFrom,
+    status: incoming.saved ? incoming.status || existing.status : existing.status || incoming.status,
+    savedAt: existing.saved && !incoming.saved ? existing.savedAt : incoming.savedAt,
+    relevance: incoming.relevance ?? existing.relevance,
+    flagged: incoming.flagged ?? existing.flagged,
   };
 }
 
@@ -420,7 +456,7 @@ export async function saveRagPapersBulk(papers: RagPaper[]): Promise<RagPaper[]>
 
 export async function updateRagPaper(
   id: string,
-  patch: Partial<Pick<RagPaper, 'userNote' | 'tags' | 'embedding'>>
+  patch: Partial<Pick<RagPaper, 'userNote' | 'tags' | 'embedding' | 'saved' | 'status' | 'flagged' | 'savedFrom'>>
 ): Promise<RagPaper[]> {
   const db = await openRagDb();
 
